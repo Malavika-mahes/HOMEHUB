@@ -3242,6 +3242,65 @@ h2 em {
   }
 }
 
+.rental-preferences {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fffefa;
+}
+
+.rental-preferences legend {
+  padding: 0 6px;
+  color: var(--green-dark);
+  font-weight: 700;
+}
+
+.dashboard-role-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 24px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.dashboard-role-switch button {
+  min-height: 38px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--green);
+  background: var(--white);
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.dashboard-role-switch button[aria-pressed="true"] {
+  border-color: var(--green);
+  color: var(--white);
+  background: var(--green);
+}
+
+.rental-preferences {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 600px) {
+  .dashboard-role-switch {
+    align-items: stretch;
+  }
+
+  .dashboard-role-switch button {
+    flex: 1 1 auto;
+  }
+}
+
 @media (min-width: 851px) {
   .search-panel {
     grid-template-columns: auto minmax(180px, 1.18fr) minmax(150px, 1fr) minmax(145px, 1fr) auto;

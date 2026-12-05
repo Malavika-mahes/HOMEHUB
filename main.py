@@ -1,14 +1,20 @@
+import base64
+import binascii
 import json
 import os
 import re
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from sqlite3 import Row
 from typing import Any
+from uuid import uuid4
 
 import jwt
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from pwdlib import PasswordHash
 
@@ -18,13 +24,75 @@ from database import get_connection, initialize_database
 JWT_ALGORITHM = "HS256"
 SESSION_COOKIE = "homehub_session"
 SESSION_MINUTES = 30
+CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+CHAT_UPLOAD_DIR = Path(os.getenv("HOMEHUB_CHAT_UPLOAD_DIR", Path(__file__).with_name("chat_uploads")))
 password_hasher = PasswordHash.recommended()
+DEMO_PROPERTY_FIXTURES = (
+    (
+        "sunroom-on-12th", "Sunroom on 12th", "Apartment", "Kakkanad, Ernakulam",
+        28500, 2, 2, "A bright apartment with a balcony, close to everyday neighbourhood conveniences.",
+        "Rent Out", 1020, "Semi-furnished",
+    ),
+    (
+        "the-fern-house", "The Fern House", "Independent House",
+        "Kowdiar, Thiruvananthapuram", 42000, 3, 2,
+        "An independent home with a courtyard and garden space.",
+        "Rent Out", 1460, "Semi-furnished",
+    ),
+    (
+        "palm-courtyard-villa", "Palm Courtyard Villa", "Villa",
+        "Panampilly Nagar, Kochi", 6800000, 4, 3,
+        "A spacious villa with an open terrace and poolside area.",
+        "Sell", 2100, "Unfurnished",
+    ),
+    (
+        "greenfield-plot", "Greenfield Plot", "Plot", "Mannuthy, Thrissur",
+        3500000, 0, 0,
+        "Sample land listing. Verify land title, zoning, and measurements independently.",
+        "Sell", 1200, "Not applicable",
+    ),
+    (
+        "little-olive-studio", "Little Olive Studio", "Studio",
+        "Calicut Beach, Kozhikode", 16500, 1, 1,
+        "A compact studio with an efficient layout and a kitchenette.",
+        "Rent Out", 520, "Fully furnished",
+    ),
+    (
+        "the-sunday-place", "The Sunday Place", "Apartment", "Vyttila, Ernakulam",
+        32000, 2, 2, "A two-bedroom apartment with a balcony and roomy kitchen.",
+        "Rent Out", 1110, "Unfurnished",
+    ),
+    (
+        "mango-tree-cottage", "Mango Tree Cottage", "Independent House",
+        "Edappally, Ernakulam", 38000, 3, 2,
+        "A family-sized home with a porch and a garden patch.",
+        "Rent Out", 1320, "Semi-furnished",
+    ),
+    (
+        "the-pocket-loft", "The Pocket Loft", "Studio",
+        "Kazhakkoottam, Thiruvananthapuram", 24000, 1, 1,
+        "An airy compact loft with a furnished living area.",
+        "Rent Out", 610, "Fully furnished",
+    ),
+    (
+        "garden-view-shared-room", "Garden View Shared Room", "PG & Rental",
+        "Palarivattom, Ernakulam", 12500, 1, 1,
+        "A private furnished room in a shared rental.",
+        "Rent Out", 240, "Fully furnished",
+    ),
+    (
+        "cedar-grove-villa", "Cedar Grove Villa", "Villa", "Kottooli, Kozhikode",
+        58000, 3, 3, "A three-bedroom villa with a small garden and balcony.",
+        "Rent Out", 1850, "Semi-furnished",
+    ),
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_database()
     bootstrap_admin()
+    bootstrap_demo_owner()
     yield
 
 
@@ -48,7 +116,6 @@ class UserCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     email: str = Field(pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
     password: str = Field(min_length=12, max_length=128)
-    account_type: str = Field(pattern="^(buyer|seller|tenant)$")
     phone: str | None = Field(default=None, max_length=20)
     whatsapp_number: str | None = Field(default=None, max_length=20)
 
@@ -63,6 +130,11 @@ class ProfileUpdate(BaseModel):
     phone: str | None = Field(default=None, max_length=20)
     whatsapp_number: str | None = Field(default=None, max_length=20)
     email: str = Field(pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+    rental_preferences: dict[str, Any] | None = None
+
+
+class ActiveRoleUpdate(BaseModel):
+    active_role: str = Field(pattern="^(buyer|seller|renter)$")
 
 
 class PasswordUpdate(BaseModel):
@@ -73,6 +145,12 @@ class PasswordUpdate(BaseModel):
 class InquiryCreate(BaseModel):
     property_id: int
     message: str = Field(min_length=8, max_length=2000)
+
+
+class ChatMessageCreate(BaseModel):
+    body: str = Field(default="", max_length=2000)
+    image_data: str | None = Field(default=None, max_length=7_000_000)
+    reply_to_message_id: int | None = Field(default=None, gt=0)
 
 
 class WishlistUpdate(BaseModel):
@@ -92,6 +170,10 @@ class ModerationUpdate(BaseModel):
 
 class ListingStatusUpdate(BaseModel):
     status: str = Field(pattern="^(Live|Sold/Rented)$")
+
+
+class InquiryStatusUpdate(BaseModel):
+    status: str = Field(pattern="^(New|Reviewed|Resolved)$")
 
 
 class UserAdminUpdate(BaseModel):
@@ -168,18 +250,118 @@ def bootstrap_admin() -> None:
         )
 
 
+def bootstrap_demo_owner() -> None:
+    email = os.getenv("HOMEHUB_DEMO_OWNER_EMAIL", "").strip().lower()
+    password = os.getenv("HOMEHUB_DEMO_OWNER_PASSWORD", "")
+    if not email and not password:
+        return
+    if os.getenv("HOMEHUB_ENV", "").lower() != "development":
+        raise RuntimeError("Demo owner bootstrap is available only when HOMEHUB_ENV=development.")
+    if not email or len(password) < 12:
+        raise RuntimeError(
+            "Demo owner bootstrap requires HOMEHUB_DEMO_OWNER_EMAIL and "
+            "HOMEHUB_DEMO_OWNER_PASSWORD (at least 12 characters)."
+        )
+    name = os.getenv("HOMEHUB_DEMO_OWNER_NAME", "HomeHub Development Owner").strip()
+    if len(name) < 2:
+        raise RuntimeError("HOMEHUB_DEMO_OWNER_NAME must contain at least two characters.")
+
+    with get_connection() as connection:
+        owner = connection.execute(
+            "SELECT * FROM users WHERE email = ? COLLATE NOCASE", (email,)
+        ).fetchone()
+        if owner and (owner["role"] == "admin" or not owner["is_active"]):
+            raise RuntimeError("The configured demo owner must be an active non-administrator account.")
+        if not owner:
+            cursor = connection.execute(
+                """
+                INSERT INTO users (
+                    name, email, password_hash, account_type, roles_json, active_role
+                )
+                VALUES (?, ?, ?, 'seller', '["buyer","seller","renter"]', 'seller')
+                """,
+                (name, email, password_hasher.hash(password)),
+            )
+            owner_id = cursor.lastrowid
+        else:
+            roles = json.loads(owner["roles_json"] or "[]")
+            if "seller" not in roles:
+                raise RuntimeError("The configured demo owner account must have the seller role.")
+            owner_id = owner["id"]
+        owner = connection.execute("SELECT * FROM users WHERE id = ?", (owner_id,)).fetchone()
+
+        for fixture in DEMO_PROPERTY_FIXTURES:
+            (
+                demo_key, title, property_type, location, price, bedrooms, bathrooms,
+                description, offer_type, area, furnishing,
+            ) = fixture
+            existing = connection.execute(
+                "SELECT id, user_id FROM properties WHERE demo_key = ?", (demo_key,)
+            ).fetchone()
+            if existing:
+                if existing["user_id"] != owner_id:
+                    raise RuntimeError(f"Demo property {demo_key} is assigned to a different owner account.")
+                continue
+            connection.execute(
+                """
+                INSERT INTO properties (
+                    title, property_type, location, price, bedrooms, bathrooms, description,
+                    offer_type, area_value, area_sqft, furnishing, owner_name, email,
+                    photos_json, user_id, demo_key, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, 'Live')
+                """,
+                (
+                    title, property_type, location, price, bedrooms, bathrooms, description,
+                    offer_type, area, area, furnishing, owner["name"],
+                    email, owner_id, demo_key,
+                ),
+            )
+        connection.execute(
+            """
+            UPDATE properties
+            SET user_id = ?, owner_name = ?, email = ?, phone = ?, whatsapp_number = ?
+            WHERE user_id IS NULL AND owner_name IS NULL AND email IS NULL
+            """,
+            (owner_id, owner["name"], email, owner["phone"], owner["whatsapp_number"]),
+        )
+
+
 def public_user(row: Row) -> dict[str, Any]:
+    roles = json.loads(row["roles_json"] or "[]")
+    if not roles:
+        legacy_role = row["account_type"]
+        roles = ["renter" if legacy_role == "tenant" else legacy_role]
     return {
         "id": row["id"],
         "name": row["name"],
         "email": row["email"],
         "role": row["role"],
         "account_type": row["account_type"],
+        "roles": roles,
+        "active_role": row["active_role"] if row["active_role"] in roles else roles[0],
+        "rental_preferences": json.loads(row["rental_preferences_json"] or "{}"),
         "phone": row["phone"],
         "whatsapp_number": row["whatsapp_number"],
         "is_active": bool(row["is_active"]),
         "created_at": row["created_at"],
     }
+
+
+def has_account_role(user: Row, role: str) -> bool:
+    return role in public_user(user)["roles"]
+
+
+def require_account_role(role: str):
+    def dependency(user: Row = Depends(get_current_user)) -> Row:
+        if not has_account_role(user, role):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"The {role} role is required for this action.",
+            )
+        return user
+
+    return dependency
 
 
 def create_session_token(user: Row) -> str:
@@ -233,6 +415,7 @@ def require_admin(user: Row = Depends(get_current_user)) -> Row:
 def serialize_property(row: Row) -> dict[str, Any]:
     property_data = dict(row)
     property_data["price_negotiable"] = bool(property_data["price_negotiable"])
+    property_data["messaging_enabled"] = bool(property_data.get("user_id"))
     property_data["photos"] = json.loads(property_data.pop("photos_json"))
     for private_field in ("owner_name", "phone", "whatsapp_number", "email"):
         property_data.pop(private_field, None)
@@ -245,6 +428,79 @@ def serialize_admin_property(row: Row) -> dict[str, Any]:
     property_data["price_negotiable"] = bool(property_data["price_negotiable"])
     property_data["photos"] = json.loads(property_data.pop("photos_json"))
     return property_data
+
+
+def chat_image_payload(image_data: str) -> tuple[bytes, str, str]:
+    match = re.fullmatch(
+        r"data:image/(jpeg|png|webp|gif);base64,([A-Za-z0-9+/]*={0,2})",
+        image_data,
+    )
+    if not match:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose a PNG, JPEG, WebP, or GIF image.",
+        )
+    try:
+        image_bytes = base64.b64decode(match.group(2), validate=True)
+    except binascii.Error as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The image data is invalid.") from error
+    if not image_bytes or len(image_bytes) > CHAT_IMAGE_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Chat images must be no larger than 5 MB.",
+        )
+    mime_type = f"image/{match.group(1)}"
+    signatures = {
+        "image/jpeg": image_bytes.startswith(b"\xff\xd8\xff"),
+        "image/png": image_bytes.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": len(image_bytes) >= 12 and image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP",
+        "image/gif": image_bytes.startswith((b"GIF87a", b"GIF89a")),
+    }
+    if not signatures[mime_type]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The image contents do not match its format.")
+    extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}[mime_type]
+    return image_bytes, mime_type, extension
+
+
+def conversation_for_user(connection, conversation_id: int, user_id: int) -> Row:
+    conversation = connection.execute(
+        """
+        SELECT id, buyer_user_id, owner_user_id, property_id
+        FROM conversations
+        WHERE id = ? AND (buyer_user_id = ? OR owner_user_id = ?)
+        """,
+        (conversation_id, user_id, user_id),
+    ).fetchone()
+    if not conversation:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+    return conversation
+
+
+def serialize_chat_message(row: Row, user_id: int) -> dict[str, Any]:
+    if row["sender_user_id"] == user_id:
+        delivery_status = "seen" if row["read_at"] else "delivered" if row["delivered_at"] else "sent"
+    else:
+        delivery_status = None
+    return {
+        "id": row["id"],
+        "sender_user_id": row["sender_user_id"],
+        "receiver_user_id": row["receiver_user_id"],
+        "sender_name": row["sender_name"],
+        "body": row["body"],
+        "message_type": row["message_type"],
+        "reply_to_message_id": row["reply_to_message_id"],
+        "reply_to": {
+            "id": row["reply_to_message_id"],
+            "sender_name": row["reply_sender_name"],
+            "body": row["reply_body"],
+            "has_image": bool(row["reply_image_file"]),
+        } if row["reply_to_message_id"] else None,
+        "created_at": row["created_at"],
+        "delivered_at": row["delivered_at"],
+        "read_at": row["read_at"],
+        "status": delivery_status,
+        "attachment_url": f"/chat/attachments/{row['id']}" if row["image_file"] else None,
+    }
 
 
 def authenticate(email: str, password: str, allowed_role: str) -> Row:
@@ -266,6 +522,8 @@ def authenticate(email: str, password: str, allowed_role: str) -> Row:
 @app.post("/auth/register", status_code=status.HTTP_201_CREATED)
 def register_user(user_data: UserCreate, response: Response):
     get_signing_secret()
+    roles = ["buyer", "seller", "renter"]
+    active_role = "buyer"
     with get_connection() as connection:
         existing = connection.execute(
             "SELECT id FROM users WHERE email = ? COLLATE NOCASE",
@@ -275,14 +533,18 @@ def register_user(user_data: UserCreate, response: Response):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account with this email already exists.")
         cursor = connection.execute(
             """
-            INSERT INTO users (name, email, password_hash, account_type, phone, whatsapp_number)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO users (
+                name, email, password_hash, account_type, roles_json, active_role, phone, whatsapp_number
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_data.name.strip(),
                 user_data.email.strip().lower(),
                 password_hasher.hash(user_data.password),
-                user_data.account_type,
+                "buyer",
+                json.dumps(roles),
+                active_role,
                 user_data.phone,
                 user_data.whatsapp_number,
             ),
@@ -332,9 +594,35 @@ def update_profile(profile: ProfileUpdate, user: Row = Depends(get_current_user)
         ).fetchone()
         if duplicate:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That email is already used by another account.")
+        if profile.rental_preferences is None:
+            connection.execute(
+                "UPDATE users SET name = ?, email = ?, phone = ?, whatsapp_number = ? WHERE id = ?",
+                (profile.name.strip(), profile.email.strip().lower(), profile.phone, profile.whatsapp_number, user["id"]),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE users
+                SET name = ?, email = ?, phone = ?, whatsapp_number = ?, rental_preferences_json = ?
+                WHERE id = ?
+                """,
+                (
+                    profile.name.strip(), profile.email.strip().lower(), profile.phone,
+                    profile.whatsapp_number, json.dumps(profile.rental_preferences), user["id"],
+                ),
+            )
+        updated = connection.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return {"user": public_user(updated)}
+
+
+@app.patch("/users/me/active-role")
+def update_active_role(selection: ActiveRoleUpdate, user: Row = Depends(get_current_user)):
+    if not has_account_role(user, selection.active_role):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This role is not assigned to your account.")
+    with get_connection() as connection:
         connection.execute(
-            "UPDATE users SET name = ?, email = ?, phone = ?, whatsapp_number = ? WHERE id = ?",
-            (profile.name.strip(), profile.email.strip().lower(), profile.phone, profile.whatsapp_number, user["id"]),
+            "UPDATE users SET active_role = ? WHERE id = ?",
+            (selection.active_role, user["id"]),
         )
         updated = connection.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
     return {"user": public_user(updated)}
@@ -360,7 +648,7 @@ def update_password(passwords: PasswordUpdate, response: Response, user: Row = D
 
 
 @app.get("/users/me/listings")
-def get_my_listings(user: Row = Depends(get_current_user)):
+def get_my_listings(user: Row = Depends(require_account_role("seller"))):
     with get_connection() as connection:
         rows = connection.execute(
             "SELECT * FROM properties WHERE user_id = ? ORDER BY id DESC", (user["id"],)
@@ -369,7 +657,7 @@ def get_my_listings(user: Row = Depends(get_current_user)):
 
 
 @app.patch("/users/me/listings/{property_id}")
-def update_my_listing(property_id: int, listing: ListingUpdate, user: Row = Depends(get_current_user)):
+def update_my_listing(property_id: int, listing: ListingUpdate, user: Row = Depends(require_account_role("seller"))):
     with get_connection() as connection:
         cursor = connection.execute(
             """
@@ -385,7 +673,7 @@ def update_my_listing(property_id: int, listing: ListingUpdate, user: Row = Depe
 
 
 @app.patch("/users/me/listings/{property_id}/status")
-def set_my_listing_status(property_id: int, status_data: ListingStatusUpdate, user: Row = Depends(get_current_user)):
+def set_my_listing_status(property_id: int, status_data: ListingStatusUpdate, user: Row = Depends(require_account_role("seller"))):
     with get_connection() as connection:
         cursor = connection.execute(
             "UPDATE properties SET status = ? WHERE id = ? AND user_id = ?",
@@ -398,8 +686,17 @@ def set_my_listing_status(property_id: int, status_data: ListingStatusUpdate, us
 
 
 @app.delete("/users/me/listings/{property_id}")
-def delete_my_listing(property_id: int, user: Row = Depends(get_current_user)):
+def delete_my_listing(property_id: int, user: Row = Depends(require_account_role("seller"))):
     with get_connection() as connection:
+        active_conversation = connection.execute(
+            "SELECT 1 FROM conversations WHERE property_id = ? AND owner_user_id = ? LIMIT 1",
+            (property_id, user["id"]),
+        ).fetchone()
+        if active_conversation:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This listing has message history and cannot be deleted. Mark it sold or rented to preserve the conversations.",
+            )
         cursor = connection.execute(
             "DELETE FROM properties WHERE id = ? AND user_id = ?", (property_id, user["id"])
         )
@@ -408,9 +705,52 @@ def delete_my_listing(property_id: int, user: Row = Depends(get_current_user)):
     return {"message": "Listing deleted."}
 
 
+@app.post("/properties/{property_id}/conversation")
+def open_property_conversation(property_id: int, user: Row = Depends(get_current_user)):
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        property_row = connection.execute(
+            "SELECT id, user_id, status FROM properties WHERE id = ?",
+            (property_id,),
+        ).fetchone()
+        if not property_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Property not found.")
+        if property_row["user_id"] == user["id"]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot message yourself about your own listing.")
+        if property_row["user_id"] is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This listing is not linked to an owner account, so chat is unavailable.",
+            )
+        conversation = connection.execute(
+            """
+            SELECT id FROM conversations
+            WHERE property_id = ? AND buyer_user_id = ? AND owner_user_id = ?
+            """,
+            (property_id, user["id"], property_row["user_id"]),
+        ).fetchone()
+        if conversation:
+            return {"conversation_id": conversation["id"], "created": False}
+        if property_row["status"] != "Live":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This listing is no longer available for new enquiries.")
+        inquiry_cursor = connection.execute(
+            "INSERT INTO inquiries (user_id, property_id, message) VALUES (?, ?, '')",
+            (user["id"], property_id),
+        )
+        conversation_cursor = connection.execute(
+            """
+            INSERT INTO conversations (inquiry_id, property_id, buyer_user_id, owner_user_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            (inquiry_cursor.lastrowid, property_id, user["id"], property_row["user_id"]),
+        )
+    return {"conversation_id": conversation_cursor.lastrowid, "created": True}
+
+
 @app.post("/inquiries", status_code=status.HTTP_201_CREATED)
 def create_inquiry(inquiry: InquiryCreate, user: Row = Depends(get_current_user)):
     with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         property_row = connection.execute(
             "SELECT id, user_id FROM properties WHERE id = ? AND status = 'Live'",
             (inquiry.property_id,),
@@ -419,15 +759,267 @@ def create_inquiry(inquiry: InquiryCreate, user: Row = Depends(get_current_user)
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Live property not found.")
         if property_row["user_id"] == user["id"]:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot inquire about your own listing.")
-        cursor = connection.execute(
-            "INSERT INTO inquiries (user_id, property_id, message) VALUES (?, ?, ?)",
-            (user["id"], inquiry.property_id, inquiry.message.strip()),
+        if property_row["user_id"] is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This listing is not linked to an owner account, so chat is unavailable.",
+            )
+        conversation = connection.execute(
+            """
+            SELECT id, inquiry_id FROM conversations
+            WHERE property_id = ? AND buyer_user_id = ? AND owner_user_id = ?
+            """,
+            (inquiry.property_id, user["id"], property_row["user_id"]),
+        ).fetchone()
+        message_body = inquiry.message.strip()
+        if conversation:
+            conversation_id = conversation["id"]
+            inquiry_id = conversation["inquiry_id"]
+            connection.execute(
+                "UPDATE inquiries SET message = ? WHERE id = ? AND message = ''",
+                (message_body, inquiry_id),
+            )
+        else:
+            cursor = connection.execute(
+                "INSERT INTO inquiries (user_id, property_id, message) VALUES (?, ?, ?)",
+                (user["id"], inquiry.property_id, message_body),
+            )
+            inquiry_id = cursor.lastrowid
+            conversation_cursor = connection.execute(
+                """
+                INSERT INTO conversations (inquiry_id, property_id, buyer_user_id, owner_user_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (inquiry_id, inquiry.property_id, user["id"], property_row["user_id"]),
+            )
+            conversation_id = conversation_cursor.lastrowid
+        connection.execute(
+            """
+            INSERT INTO messages (conversation_id, sender_user_id, receiver_user_id, body)
+            VALUES (?, ?, ?, ?)
+            """,
+            (conversation_id, user["id"], property_row["user_id"], message_body),
+        )
+        connection.execute(
+            "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (conversation_id,),
         )
         row = connection.execute(
             "SELECT id, property_id, message, status, created_at FROM inquiries WHERE id = ?",
-            (cursor.lastrowid,),
+            (inquiry_id,),
         ).fetchone()
-    return dict(row)
+    return {**dict(row), "conversation_id": conversation_id}
+
+
+@app.get("/users/me/conversations")
+def get_my_conversations(user: Row = Depends(get_current_user)):
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE messages
+            SET delivered_at = COALESCE(delivered_at, CURRENT_TIMESTAMP)
+            WHERE sender_user_id != ?
+              AND conversation_id IN (
+                  SELECT id FROM conversations WHERE buyer_user_id = ? OR owner_user_id = ?
+              )
+            """,
+            (user["id"], user["id"], user["id"]),
+        )
+        rows = connection.execute(
+            """
+            SELECT c.id, c.property_id, c.updated_at,
+                   p.title AS property_title, p.location AS property_location, p.photos_json,
+                   other_user.name AS other_person_name,
+                   latest.id AS last_message_id, latest.body AS last_message,
+                   latest.created_at AS last_message_at, latest.image_file AS last_image_file,
+                   latest.sender_user_id AS last_message_sender_user_id,
+                   (SELECT COUNT(*) FROM messages unread
+                    WHERE unread.conversation_id = c.id
+                      AND unread.sender_user_id != ?
+                      AND unread.read_at IS NULL) AS unread_count
+            FROM conversations c
+            JOIN properties p ON p.id = c.property_id
+            JOIN users other_user ON other_user.id = CASE
+                WHEN c.buyer_user_id = ? THEN c.owner_user_id ELSE c.buyer_user_id
+            END
+            LEFT JOIN messages latest ON latest.id = (
+                SELECT m.id FROM messages m
+                WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1
+            )
+            WHERE c.buyer_user_id = ? OR c.owner_user_id = ?
+            ORDER BY c.updated_at DESC, c.id DESC
+            """,
+            (user["id"], user["id"], user["id"], user["id"]),
+        ).fetchall()
+    conversations = []
+    for row in rows:
+        property_photos = json.loads(row["photos_json"] or "[]")
+        conversations.append(
+            {
+                "id": row["id"],
+                "property_id": row["property_id"],
+                "property_title": row["property_title"],
+                "property_location": row["property_location"],
+                "property_image": property_photos[0] if property_photos else None,
+                "other_person_name": row["other_person_name"],
+                "last_message": row["last_message"] or ("[Image]" if row["last_image_file"] else ""),
+                "last_message_at": row["last_message_at"],
+                "last_message_id": row["last_message_id"],
+                "last_message_sender_user_id": row["last_message_sender_user_id"],
+                "last_message_is_image": bool(row["last_image_file"]),
+                "unread_count": row["unread_count"],
+            }
+        )
+    return conversations
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages(conversation_id: int, user: Row = Depends(get_current_user)):
+    with get_connection() as connection:
+        conversation_for_user(connection, conversation_id, user["id"])
+        connection.execute(
+            """
+            UPDATE messages
+            SET delivered_at = COALESCE(delivered_at, CURRENT_TIMESTAMP),
+                read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
+            WHERE conversation_id = ? AND sender_user_id != ?
+            """,
+            (conversation_id, user["id"]),
+        )
+        rows = connection.execute(
+            """
+            SELECT m.*, sender.name AS sender_name,
+                   reply.sender_user_id AS reply_sender_user_id,
+                   reply_sender.name AS reply_sender_name,
+                   reply.body AS reply_body, reply.image_file AS reply_image_file
+            FROM messages m
+            JOIN users sender ON sender.id = m.sender_user_id
+            LEFT JOIN messages reply ON reply.id = m.reply_to_message_id
+            LEFT JOIN users reply_sender ON reply_sender.id = reply.sender_user_id
+            WHERE m.conversation_id = ?
+            ORDER BY m.id
+            """,
+            (conversation_id,),
+        ).fetchall()
+    return [serialize_chat_message(row, user["id"]) for row in rows]
+
+
+@app.post("/conversations/{conversation_id}/messages", status_code=status.HTTP_201_CREATED)
+def send_conversation_message(
+    conversation_id: int,
+    message: ChatMessageCreate,
+    user: Row = Depends(get_current_user),
+):
+    body = message.body.strip()
+    if not body and not message.image_data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Write a message or attach an image.")
+
+    with get_connection() as connection:
+        conversation = conversation_for_user(connection, conversation_id, user["id"])
+        if message.reply_to_message_id:
+            replied_message = connection.execute(
+                "SELECT id FROM messages WHERE id = ? AND conversation_id = ?",
+                (message.reply_to_message_id, conversation_id),
+            ).fetchone()
+            if not replied_message:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="You can only reply to a message in this conversation.",
+                )
+        receiver_user_id = (
+            conversation["owner_user_id"]
+            if conversation["buyer_user_id"] == user["id"]
+            else conversation["buyer_user_id"]
+        )
+
+    image_bytes = None
+    mime_type = None
+    extension = None
+    if message.image_data:
+        image_bytes, mime_type, extension = chat_image_payload(message.image_data)
+
+    image_file = f"{uuid4().hex}{extension}" if extension else None
+    if image_file:
+        try:
+            CHAT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            (CHAT_UPLOAD_DIR / image_file).write_bytes(image_bytes)
+        except OSError as error:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="The chat image could not be saved.",
+            ) from error
+
+    try:
+        with get_connection() as connection:
+            conversation_for_user(connection, conversation_id, user["id"])
+            cursor = connection.execute(
+                """
+                INSERT INTO messages (
+                    conversation_id, sender_user_id, receiver_user_id, reply_to_message_id,
+                    message_type, body, image_file, image_mime
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conversation_id, user["id"], receiver_user_id, message.reply_to_message_id,
+                    "image" if image_file and not body else "mixed" if image_file else "text",
+                    body, image_file, mime_type,
+                ),
+            )
+            message_id = cursor.lastrowid
+            connection.execute(
+                "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (conversation_id,),
+            )
+            connection.execute(
+                """
+                UPDATE inquiries SET message = ?
+                WHERE id = (SELECT inquiry_id FROM conversations WHERE id = ?)
+                  AND message = ''
+                """,
+                (body or "[Image]", conversation_id),
+            )
+            row = connection.execute(
+                """
+                SELECT m.*, sender.name AS sender_name,
+                       reply.sender_user_id AS reply_sender_user_id,
+                       reply_sender.name AS reply_sender_name,
+                       reply.body AS reply_body, reply.image_file AS reply_image_file
+                FROM messages m JOIN users sender ON sender.id = m.sender_user_id
+                LEFT JOIN messages reply ON reply.id = m.reply_to_message_id
+                LEFT JOIN users reply_sender ON reply_sender.id = reply.sender_user_id
+                WHERE m.id = ?
+                """,
+                (message_id,),
+            ).fetchone()
+    except (sqlite3.Error, HTTPException):
+        if image_file:
+            (CHAT_UPLOAD_DIR / image_file).unlink(missing_ok=True)
+        raise
+    return serialize_chat_message(row, user["id"])
+
+
+@app.get("/chat/attachments/{message_id}")
+def get_chat_attachment(message_id: int, user: Row = Depends(get_current_user)):
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT m.image_file, m.image_mime, c.buyer_user_id, c.owner_user_id
+            FROM messages m JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.id = ? AND m.image_file IS NOT NULL
+            """,
+            (message_id,),
+        ).fetchone()
+    if not row or user["id"] not in (row["buyer_user_id"], row["owner_user_id"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    image_path = CHAT_UPLOAD_DIR / Path(row["image_file"]).name
+    if not image_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    return FileResponse(
+        image_path,
+        media_type=row["image_mime"],
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/users/me/inquiries")
@@ -442,6 +1034,50 @@ def get_my_inquiries(user: Row = Depends(get_current_user)):
             (user["id"],),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+@app.get("/users/me/listing-inquiries")
+def get_listing_inquiries(user: Row = Depends(require_account_role("seller"))):
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT i.id, i.property_id, i.message, i.status, i.created_at,
+                   p.title AS property_title, p.location,
+                   u.name AS buyer_name, u.email AS buyer_email
+            FROM inquiries i
+            JOIN properties p ON p.id = i.property_id
+            JOIN users u ON u.id = i.user_id
+            WHERE p.user_id = ?
+            ORDER BY i.id DESC
+            """,
+            (user["id"],),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.patch("/users/me/listing-inquiries/{inquiry_id}")
+def update_listing_inquiry(
+    inquiry_id: int,
+    update: InquiryStatusUpdate,
+    user: Row = Depends(require_account_role("seller")),
+):
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE inquiries SET status = ?
+            WHERE id = ? AND property_id IN (
+                SELECT id FROM properties WHERE user_id = ?
+            )
+            """,
+            (update.status, inquiry_id, user["id"]),
+        )
+        if not cursor.rowcount:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Enquiry not found.")
+        row = connection.execute(
+            "SELECT id, property_id, message, status, created_at FROM inquiries WHERE id = ?",
+            (inquiry_id,),
+        ).fetchone()
+    return dict(row)
 
 
 @app.get("/users/me/wishlist")
@@ -608,7 +1244,13 @@ def read_root():
 def get_properties():
     with get_connection() as connection:
         rows = connection.execute(
-            "SELECT * FROM properties WHERE status = 'Live' ORDER BY id"
+            """
+            SELECT p.*, owner.name AS owner_account_name
+            FROM properties p
+            LEFT JOIN users owner ON owner.id = p.user_id
+            WHERE p.status = 'Live'
+            ORDER BY p.id
+            """
         ).fetchall()
         return [serialize_property(row) for row in rows]
 
@@ -621,7 +1263,12 @@ def get_property(property_id: int):
             (property_id,),
         )
         row = connection.execute(
-            "SELECT * FROM properties WHERE id = ? AND status = 'Live'",
+            """
+            SELECT p.*, owner.name AS owner_account_name
+            FROM properties p
+            LEFT JOIN users owner ON owner.id = p.user_id
+            WHERE p.id = ? AND p.status = 'Live'
+            """,
             (property_id,),
         ).fetchone()
     if not row:
@@ -630,7 +1277,7 @@ def get_property(property_id: int):
 
 
 @app.post("/properties", status_code=status.HTTP_201_CREATED)
-def add_property(property_data: PropertyCreate, user: Row = Depends(get_current_user)):
+def add_property(property_data: PropertyCreate, user: Row = Depends(require_account_role("seller"))):
     with get_connection() as connection:
         cursor = connection.execute(
             """

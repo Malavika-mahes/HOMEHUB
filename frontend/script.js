@@ -188,6 +188,7 @@ const viewAllCategoriesButton = document.querySelector("#view-all-categories");
 const propertyDialog = document.querySelector("#property-dialog");
 const dialogContent = document.querySelector("#dialog-content");
 const dialogCloseButton = document.querySelector("#dialog-close");
+const propertyChatDialog = document.querySelector("#property-chat-dialog");
 const menuToggle = document.querySelector("#menu-toggle");
 const mainNavigation = document.querySelector("#main-navigation");
 const featureMenu = document.querySelector(".nav-more");
@@ -209,6 +210,18 @@ let adminUserSearch = "";
 let apiProperties = [];
 let apiPropertiesLoaded = false;
 let authenticatedSessionUser = null;
+let chatRefreshTimer = null;
+let chatRefreshBusy = false;
+let chatLastMessageId = 0;
+let chatInboxMessageIds = new Map();
+let propertyChatProperty = null;
+let chatInboxInitialized = false;
+let pendingChatImage = null;
+let pendingChatReply = null;
+const propertyChatPreviews = new Map();
+let propertyChatMessageSequence = 0;
+const CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const CHAT_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const chatWindow = document.querySelector("#homehub-chat-window");
 const chatLauncher = document.querySelector("#chat-launcher");
 const chatCloseButton = document.querySelector("#chat-close");
@@ -312,15 +325,17 @@ function mapApiProperty(record) {
     bedrooms: record.bedrooms,
     bathrooms: record.bathrooms,
     furnishing: record.furnishing || "Not specified",
-    amenities: [],
+    amenities: Array.isArray(record.amenities) ? record.amenities : [],
     description: record.description || "",
     image: images[0] || getDefaultPropertyImage(propertyType),
     gallery: images.slice(1),
     imageAlt: `Owner-uploaded photo of ${record.title}`,
     status: record.status,
     views: record.views,
-    ownerName: "Verified HomeHub account",
-    ownerContact: "",
+    ownerName: record.owner_name || record.owner_account_name || "",
+    ownerContact: record.email || record.owner_account_email || "",
+    ownerPhone: record.phone || "",
+    messagingEnabled: Boolean(record.messaging_enabled),
     ownerId: `account-${record.user_id || ""}`
   };
 }
@@ -848,7 +863,9 @@ function makePropertyCard(property, options = {}) {
   return `
     <article class="property-card" data-property-card="${escapeHTML(property.id)}">
       <div class="card-image-wrap">
-        <img class="card-image" src="${escapeHTML(property.image)}" alt="${escapeHTML(property.imageAlt || property.title)}" loading="lazy">
+        <a class="card-image-link" href="#/property/${encodeURIComponent(property.id)}" aria-label="View details for ${escapeHTML(property.title)}">
+          <img class="card-image" src="${escapeHTML(property.image)}" alt="${escapeHTML(property.imageAlt || property.title)}" loading="lazy">
+        </a>
         <span class="purpose-badge${options.showStatus ? " buy-property-status" : ""}">${escapeHTML(badge)}</span>
         <button class="wishlist-button${saved ? " is-saved" : ""}" type="button" data-action="wishlist" data-id="${escapeHTML(property.id)}" aria-label="${saved ? "Remove" : "Add"} ${escapeHTML(property.title)} ${saved ? "from" : "to"} wishlist" aria-pressed="${saved}">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 8.8c0 4.4-8.8 10-8.8 10S3.2 13.2 3.2 8.8a4.6 4.6 0 0 1 8.8-1.7 4.6 4.6 0 0 1 8.8 1.7Z"/></svg>
@@ -861,11 +878,6 @@ function makePropertyCard(property, options = {}) {
         <div class="card-meta">${escapeHTML(rooms)}</div>
         <div class="card-bottom">
           <p class="card-price">${formatPrice(property.price)}<small>${property.purpose === "Buy" ? ` total${property.backendId ? "" : " · sample"}` : ` / month${property.backendId ? "" : " · sample"}`}</small></p>
-          <div class="card-actions">
-            <button class="details-button" type="button" data-action="quick-view" data-id="${escapeHTML(property.id)}" aria-label="Quick view ${escapeHTML(property.title)}">Quick view</button>
-            <a class="details-button detail-link" href="#/property/${encodeURIComponent(property.id)}">Details ↗</a>
-            ${options.contactLink ? `<a class="details-button detail-link" href="#/property/${encodeURIComponent(property.id)}">Contact</a>` : ""}
-          </div>
           <button class="compare-toggle${compared ? " is-selected" : ""}" type="button" data-action="compare" data-id="${escapeHTML(property.id)}" aria-pressed="${compared}">${compared ? "✓ Comparing" : "+ Compare"}</button>
         </div>
       </div>
@@ -1206,7 +1218,9 @@ function makeRentalCard(property) {
   return `
     <article class="property-card rental-property-card" data-property-card="${escapeHTML(property.id)}">
       <div class="card-image-wrap">
-        <img class="card-image" src="${escapeHTML(property.image)}" alt="${escapeHTML(property.imageAlt || property.title)}" loading="lazy">
+        <a class="card-image-link" href="#/property/${encodeURIComponent(property.id)}" aria-label="View details for ${escapeHTML(property.title)}">
+          <img class="card-image" src="${escapeHTML(property.image)}" alt="${escapeHTML(property.imageAlt || property.title)}" loading="lazy">
+        </a>
         <span class="purpose-badge">${escapeHTML(property.furnishing || "Furnishing not specified")}</span>
         <button class="wishlist-button${saved ? " is-saved" : ""}" type="button" data-action="wishlist" data-id="${escapeHTML(property.id)}" aria-label="${saved ? "Remove" : "Add"} ${escapeHTML(property.title)} ${saved ? "from" : "to"} wishlist" aria-pressed="${saved}">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 8.8c0 4.4-8.8 10-8.8 10S3.2 13.2 3.2 8.8a4.6 4.6 0 0 1 8.8-1.7 4.6 4.6 0 0 1 8.8 1.7Z"/></svg>
@@ -1220,11 +1234,6 @@ function makeRentalCard(property) {
         <ul class="rental-amenities">${amenities.map((amenity) => `<li>${escapeHTML(amenity)}</li>`).join("") || "<li>Amenities not specified</li>"}</ul>
         <div class="card-bottom">
           <p class="card-price">${formatPrice(property.price)}<small> / month${property.backendId ? "" : " · sample"}</small></p>
-          <div class="card-actions">
-            <button class="details-button" type="button" data-action="quick-view" data-id="${escapeHTML(property.id)}">Quick view</button>
-            <a class="details-button detail-link" href="#/property/${encodeURIComponent(property.id)}">Details ↗</a>
-            <a class="details-button detail-link" href="#/property/${encodeURIComponent(property.id)}">Contact</a>
-          </div>
           <button class="compare-toggle${compared ? " is-selected" : ""}" type="button" data-action="compare" data-id="${escapeHTML(property.id)}" aria-pressed="${compared}">${compared ? "✓ Comparing" : "+ Compare"}</button>
         </div>
       </div>
@@ -1531,19 +1540,45 @@ function renderDetails(id) {
     if (property.backendId) {
       apiRequest(`/properties/${encodeURIComponent(property.backendId)}`)
         .then((record) => {
-          property.views = record.views;
-          const count = document.querySelector(`[data-property-card="${CSS.escape(String(property.id))}"] .listing-view-count`);
-          if (count) count.textContent = `${record.views} views`;
+          const detailedProperty = mapApiProperty(record);
+          apiProperties = apiProperties.map((item) => String(item.id) === String(property.id) ? detailedProperty : item);
+          if (routeParts()[0] === "property" && routeParts()[1] === String(id)) {
+            renderPropertyDetails(detailedProperty);
+          }
         })
-        .catch((error) => console.error("Could not record this listing view.", error));
+        .catch((error) => {
+          console.error("Could not load this property's full details.", error);
+          if (routeParts()[0] === "property" && routeParts()[1] === String(id)) {
+            renderPropertyDetails(property, error.message);
+          }
+        });
+      renderPageShell(property.title, `${property.propertyType} · ${property.location}`, `
+        <div class="detail-loading" role="status">Loading property details…</div>`);
+      return;
     }
   }
+  renderPropertyDetails(property);
+}
+
+function renderPropertyDetails(property, detailLoadError = "") {
   const saved = wishlistedPropertyIds.has(String(property.id));
+  const compared = readStorage(storageKeys.compare, []).map(String).includes(String(property.id));
   const imageList = [property.image, ...(property.gallery || [])];
   const interiorImages = getInnerViewImages(property);
-  renderPageShell(property.title, `${property.propertyType} · ${property.location} · ${property.purpose} sample listing`, `
+  const agentName = property.ownerName || property.agentName || "";
+  const agentEmail = property.ownerContact || property.email || "";
+  const agentPhone = property.ownerPhone || property.phone || "";
+  const callTarget = agentPhone ? `tel:${agentPhone.replace(/[^\d+]/g, "")}` : "";
+  const contactAction = property.backendId && property.messagingEnabled
+    ? `<button class="primary-button contact-action" type="button" data-action="open-property-chat" data-id="${escapeHTML(property.id)}">Contact Agent</button>`
+    : agentEmail
+      ? `<a class="primary-button contact-action" href="mailto:${escapeHTML(agentEmail)}?subject=${encodeURIComponent(`Enquiry about ${property.title}`)}">Contact Agent</a>`
+      : '<button class="primary-button contact-action" type="button" disabled>Contact Agent · unavailable</button>';
+  const enquiryLink = `<button class="primary-button" type="button" data-action="open-property-chat" data-id="${escapeHTML(property.id)}">Send an enquiry</button>`;
+  renderPageShell(property.title, `${property.propertyType} · ${property.location} · ${property.purpose}`, `
     <div class="detail-page">
-      <div class="detail-gallery detail-gallery--listing-photos">${imageList.map((image, index) => `<img src="${escapeHTML(image)}" alt="${escapeHTML(property.title)} sample photo ${index + 1}">`).join("")}</div>
+      ${detailLoadError ? `<p class="detail-load-warning" role="status">Live details could not be refreshed: ${escapeHTML(detailLoadError)}. Showing the listing information currently available.</p>` : ""}
+      <div class="detail-gallery detail-gallery--listing-photos">${imageList.map((image, index) => `<img src="${escapeHTML(image)}" alt="${escapeHTML(property.title)} property photo ${index + 1}">`).join("")}</div>
       ${interiorImages.length ? `<section class="detail-interiors" aria-labelledby="detail-interiors-title">
         <div><h2 id="detail-interiors-title">Inside the property</h2><p>Sample interior photos; images may be shared between listings.</p></div>
         <div class="interior-image-grid">${interiorImages.map((image, index) => `<img src="${escapeHTML(image)}" alt="Sample interior view ${index + 1} for ${escapeHTML(property.title)}">`).join("")}</div>
@@ -1551,41 +1586,682 @@ function renderDetails(id) {
       <div class="detail-columns">
         <article class="detail-main">
           <div class="detail-title-row"><div><p class="card-location">⌖ ${escapeHTML(property.location)}</p><h2>${escapeHTML(property.title)}</h2></div><button class="secondary-button" type="button" data-action="wishlist" data-id="${escapeHTML(property.id)}">${saved ? "♥ Saved" : "♡ Add to wishlist"}</button></div>
-          <p class="detail-price">${formatPrice(property.price)} <small>${property.purpose === "Buy" ? "total · sample price" : "/ month · sample price"}</small></p>
+          <p class="detail-price">${formatPrice(property.price)} <small>${property.purpose === "Buy" ? "total price" : "per month"}</small></p>
           <p>${escapeHTML(property.description)}</p>
           <dl class="detail-facts">
             <div><dt>Area</dt><dd>${escapeHTML(property.area)}</dd></div>
-            <div><dt>Bedrooms</dt><dd>${property.bedrooms || "Not applicable"}</dd></div>
-            <div><dt>Bathrooms</dt><dd>${property.bathrooms || "Not applicable"}</dd></div>
+            <div><dt>Bedrooms</dt><dd>${Number(property.bedrooms) > 0 ? property.bedrooms : "Not applicable"}</dd></div>
+            <div><dt>Bathrooms</dt><dd>${Number(property.bathrooms) > 0 ? property.bathrooms : "Not applicable"}</dd></div>
             <div><dt>Furnishing</dt><dd>${escapeHTML(property.furnishing)}</dd></div>
-            <div><dt>Type</dt><dd>${escapeHTML(property.propertyType)}</dd></div>
+            <div><dt>Property type</dt><dd>${escapeHTML(property.propertyType)}</dd></div>
             <div><dt>Location</dt><dd>${escapeHTML(property.location)}</dd></div>
           </dl>
-          <h3>Amenities (sample details)</h3><ul class="amenity-list">${property.amenities.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>
-          <div class="detail-actions"><a class="secondary-button" href="#/listings">← Back to listings</a><button class="secondary-button" type="button" data-action="add-compare" data-id="${escapeHTML(property.id)}">Add to compare</button><a class="primary-button" href="#/visits/${encodeURIComponent(property.id)}">Schedule a visit</a></div>
+          <h3>Amenities</h3><ul class="amenity-list">${(property.amenities || []).map((item) => `<li>${escapeHTML(item)}</li>`).join("") || "<li class=\"amenity-empty\">Not provided</li>"}</ul>
+          <div class="detail-actions">
+            <a class="secondary-button" href="#/listings">← Back to listings</a>
+            <button class="secondary-button" type="button" data-action="add-compare" data-id="${escapeHTML(property.id)}" aria-pressed="${compared}">${compared ? "✓ Added to compare" : "Add to compare"}</button>
+            <a class="primary-button" href="#/visits/${encodeURIComponent(property.id)}">Schedule a visit</a>
+          </div>
         </article>
         <aside class="contact-panel">
-          <h2>Contact (sample)</h2><p>${escapeHTML(property.ownerName)}<br>${escapeHTML(property.ownerContact)}</p>
-          <p class="prototype-warning">These are demonstration contact details. No message is sent to this address.</p>
-          ${property.backendId ? `<form id="enquiry-form" data-property-id="${escapeHTML(property.backendId)}" class="stacked-form">
-            <h3>Send an enquiry</h3>
-            <p>Sign in to send an enquiry and keep it in your dashboard.</p>
-            <label>Message<textarea name="message" required minlength="8" maxlength="2000" rows="4" placeholder="Ask the owner a question"></textarea></label>
-            <button class="primary-button" type="submit">Send enquiry</button>
-            <p class="form-message" aria-live="polite"></p>
-          </form>` : '<p class="prototype-warning">This sample property is for demonstration only; enquiries are available on approved live listings.</p>'}
+          <p class="eyebrow">PERSONALIZED SUPPORT</p>
+          <h2>Contact Details</h2>
+          <dl class="contact-facts">
+            <div><dt>Agent</dt><dd>${escapeHTML(agentName || "Not provided")}</dd></div>
+            <div><dt>Email</dt><dd>${agentEmail ? `<a href="mailto:${escapeHTML(agentEmail)}">${escapeHTML(agentEmail)}</a>` : "Not provided"}</dd></div>
+            <div><dt>Phone</dt><dd>${agentPhone ? `<a href="tel:${escapeHTML(agentPhone.replace(/[^\d+]/g, ""))}">${escapeHTML(agentPhone)}</a>` : "Not provided"}</dd></div>
+          </dl>
+          ${contactAction}
+          ${callTarget ? `<a class="secondary-button contact-action" href="${escapeHTML(callTarget)}">Call Now</a>` : '<button class="secondary-button contact-action" type="button" disabled>Call Now · unavailable</button>'}
+          <div class="property-enquiry-action"><h3>Send an enquiry</h3><p>Start a private conversation with the property owner.</p>${enquiryLink}</div>
         </aside>
       </div>
     </div>`);
+  const pendingPropertyChat = sessionStorage.getItem("homehub-pending-property-chat");
+  if (pendingPropertyChat && String(property.backendId) === pendingPropertyChat) {
+    sessionStorage.removeItem("homehub-pending-property-chat");
+    void openPropertyChat(property);
+  }
+}
+
+function stopChatPolling() {
+  if (chatRefreshTimer) window.clearInterval(chatRefreshTimer);
+  chatRefreshTimer = null;
+  chatRefreshBusy = false;
+}
+
+function chatTimeLabel(value) {
+  if (!value) return "";
+  const date = new Date(`${String(value).replace(" ", "T")}Z`);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+}
+
+function propertyChatTimeLabel(value) {
+  return new Date(value).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+}
+
+function getPropertyChatPreview(property) {
+  const key = String(property.id);
+  if (!propertyChatPreviews.has(key)) {
+    const listedAgent = property.agentName || property.ownerName || "HomeHub Property Agent";
+    const agentName = String(listedAgent).replace(/^Demo (?:owner|agent):\s*/i, "");
+    const bedrooms = Number(property.bedrooms) > 0
+      ? `${property.bedrooms} ${Number(property.bedrooms) === 1 ? "bedroom" : "bedrooms"}`
+      : `${String(property.propertyType || "property").toLocaleLowerCase()} listing`;
+    const bathrooms = Number(property.bathrooms) > 0
+      ? ` and ${property.bathrooms} ${Number(property.bathrooms) === 1 ? "bathroom" : "bathrooms"}`
+      : "";
+    const amenities = (property.amenities || []).filter(Boolean);
+    const parking = amenities.find((item) => /parking|garage|carport/i.test(item));
+    const propertyPrice = `${formatPrice(property.price)}${property.purpose === "Buy" ? " total" : " per month"}`;
+    const now = Date.now();
+    const messages = [
+      {
+        sender: "user",
+        senderName: "You",
+        body: `Hi, I’m interested in ${property.title} in ${property.location}. Is it still available, and could I arrange a visit?`,
+        minutesAgo: 18,
+        status: "seen"
+      },
+      {
+        sender: "agent",
+        senderName: agentName,
+        body: `Hello! The listing shows ${propertyPrice} for this ${bedrooms}${bathrooms}. I can’t verify live availability or book a viewing in this local preview, so please confirm both with the property contact.`,
+        minutesAgo: 16,
+        status: "seen"
+      },
+      {
+        sender: "user",
+        senderName: "You",
+        body: "Thanks. Could you tell me a little more about the amenities and parking? I’d also like to understand the booking details.",
+        minutesAgo: 9,
+        status: "seen"
+      },
+      {
+        sender: "agent",
+        senderName: agentName,
+        body: `${amenities.length ? `The listing mentions ${amenities.join(", ")}.` : "The listing doesn’t include amenity details."} ${parking ? `The listing includes ${parking}.` : "Parking isn’t specified in the listing."} Please confirm any deposit, fees, and agreement terms directly with the property contact before making a decision.`,
+        minutesAgo: 7,
+        status: "seen"
+      }
+    ].map((message) => ({
+      ...message,
+      id: ++propertyChatMessageSequence,
+      imageData: "",
+      createdAt: new Date(now - message.minutesAgo * 60 * 1000),
+      replyTo: null
+    }));
+    propertyChatPreviews.set(key, {
+      agentName,
+      messages
+    });
+  }
+  return propertyChatPreviews.get(key);
+}
+
+function renderPropertyChatPreview() {
+  const property = propertyChatProperty;
+  if (!property) return;
+  const conversation = getPropertyChatPreview(property);
+  const thread = document.querySelector("#property-chat-thread");
+  if (!thread) return;
+
+  const oldTranscript = thread.querySelector(".chat-message-list");
+  const wasNearBottom = !oldTranscript || oldTranscript.scrollHeight - oldTranscript.scrollTop - oldTranscript.clientHeight < 100;
+  const oldInput = thread.querySelector("#chat-message-input");
+  const draft = oldInput ? oldInput.value : "";
+  const hadFocus = document.activeElement === oldInput;
+  const selectionStart = hadFocus ? oldInput.selectionStart : null;
+  const selectionEnd = hadFocus ? oldInput.selectionEnd : null;
+  const agentInitials = conversation.agentName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+  const propertyThumbnail = property.image || getDefaultPropertyImage(property.propertyType);
+
+  thread.innerHTML = `<header class="chat-thread-header property-chat-thread-header">
+    <span class="property-chat-owner-avatar" aria-hidden="true">${escapeHTML(agentInitials || "HH")}</span>
+    <a class="chat-thread-property-image" href="#/property/${encodeURIComponent(property.id)}"><img src="${escapeHTML(propertyThumbnail)}" alt="${escapeHTML(property.title)}"></a>
+    <div><h2>${escapeHTML(conversation.agentName)}</h2><p>${escapeHTML(property.title)} · ${escapeHTML(property.location)}</p></div>
+    <button class="property-chat-close" type="button" data-action="close-property-chat" aria-label="Close property chat">×</button>
+  </header>
+  <p class="chat-local-notice">Local preview only: messages and replies stay in this browser session; the property contact won’t receive them.</p>
+  <div class="chat-message-list" id="chat-message-list" role="log" aria-live="polite" aria-relevant="additions text">
+    ${conversation.messages.map((message) => {
+      const own = message.sender === "user";
+      const status = !own
+        ? ""
+        : message.status === "seen"
+        ? '<span class="chat-message-status is-seen" aria-label="Seen in this local preview">✓✓<small>Seen</small></span>'
+        : message.status === "delivered"
+          ? '<span class="chat-message-status" aria-label="Delivered in this local preview">✓✓<small>Delivered</small></span>'
+          : '<span class="chat-message-status" aria-label="Sent in this local preview">✓<small>Sent</small></span>';
+      return `<article class="chat-message-bubble${own ? " is-own-message" : ""}" data-message-id="${message.id}">
+        <strong class="chat-sender-name">${escapeHTML(own ? "You" : message.senderName)}</strong>
+        ${message.replyTo ? `<div class="chat-reply-quote"><strong>${escapeHTML(message.replyTo.senderName)}</strong><span>${escapeHTML(message.replyTo.body || (message.replyTo.hasImage ? "Image attachment" : ""))}</span></div>` : ""}
+        ${message.imageData ? `<img class="chat-shared-image" src="${escapeHTML(message.imageData)}" alt="Image attached to message">` : ""}
+        ${message.body ? `<p>${escapeHTML(message.body)}</p>` : ""}
+        <footer><time>${escapeHTML(propertyChatTimeLabel(message.createdAt))}</time><button type="button" class="chat-reply-button" data-action="reply-chat-message" data-id="${message.id}" data-sender="${escapeHTML(own ? "You" : message.senderName)}" data-body="${escapeHTML(message.body || "")}" data-has-image="${Boolean(message.imageData)}">Reply</button>${status}</footer>
+      </article>`;
+    }).join("")}
+  </div>
+  ${pendingChatReply ? `<div class="chat-reply-preview" id="chat-reply-preview"><span>Replying to <strong>${escapeHTML(pendingChatReply.sender)}</strong><small>${escapeHTML(pendingChatReply.body || (pendingChatReply.hasImage ? "Image attachment" : ""))}</small></span><button type="button" data-action="cancel-chat-reply" aria-label="Cancel reply">×</button></div>` : ""}
+  <div class="chat-image-preview" id="chat-image-preview" ${pendingChatImage ? "" : "hidden"}>${pendingChatImage ? `<img src="${escapeHTML(pendingChatImage.dataUrl)}" alt="Selected image preview"><span>${escapeHTML(pendingChatImage.name)}</span><button type="button" class="chat-remove-image" data-action="remove-chat-image" aria-label="Remove selected image">×</button>` : ""}</div>
+  <form class="chat-message-composer" id="chat-message-form" data-conversation-id="${escapeHTML(property.id)}" data-chat-context="local-preview">
+    <label class="chat-attachment-button" for="chat-image-input" title="Attach an image" aria-label="Attach an image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5l8-8a4.25 4.25 0 0 1 6 6l-8 8a2.5 2.5 0 0 1-3.5-3.5l7-7"/><path d="m6.8 17.2 9.4-9.4"/></svg></label>
+    <input class="visually-hidden" id="chat-image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" aria-label="Choose an image to share">
+    <label class="visually-hidden" for="chat-message-input">Write a message</label>
+    <textarea id="chat-message-input" name="body" maxlength="2000" rows="1" placeholder="Write a message…" autocomplete="off">${escapeHTML(draft)}</textarea>
+    <button class="chat-send-button" type="submit">Send</button>
+  </form>
+  <p class="chat-upload-help">PNG, JPEG, WebP or GIF · up to 5 MB</p>`;
+
+  const transcript = thread.querySelector("#chat-message-list");
+  if (wasNearBottom) transcript.scrollTop = transcript.scrollHeight;
+  const input = thread.querySelector("#chat-message-input");
+  if (hadFocus && input) {
+    input.focus();
+    input.setSelectionRange(selectionStart, selectionEnd);
+  } else if (!oldTranscript && input) {
+    input.focus();
+  }
+}
+
+function createPropertyChatReply(property, body) {
+  const question = body.toLocaleLowerCase();
+  const replies = [];
+  const amenities = (property.amenities || []).filter(Boolean);
+  const parking = amenities.find((item) => /parking|garage|carport/i.test(item));
+  const agentName = String(property.agentName || property.ownerName || "the property contact").replace(/^Demo (?:owner|agent):\s*/i, "");
+
+  if (/available|availability|vacant|still there|still on the market/.test(question)) {
+    replies.push("I can’t check live availability in this preview, so please confirm the current status with the property contact.");
+  }
+  if (/price|cost|rent|monthly|budget|deposit|fee|booking|book|advance|agreement|lease/.test(question)) {
+    const amount = `${formatPrice(property.price)}${property.purpose === "Buy" ? " total" : " per month"}`;
+    replies.push(`The listed price is ${amount}. Please confirm any deposit, fees, and agreement terms directly before proceeding.`);
+  }
+  if (/bed|bedroom|bath|room/.test(question) && Number(property.bedrooms) > 0) {
+    replies.push(`The listing shows ${property.bedrooms} ${Number(property.bedrooms) === 1 ? "bedroom" : "bedrooms"}${Number(property.bathrooms) > 0 ? ` and ${property.bathrooms} ${Number(property.bathrooms) === 1 ? "bathroom" : "bathrooms"}` : ""}.`);
+  }
+  if (/where|location|area|neighbourhood|neighborhood|nearby|commute/.test(question)) {
+    replies.push(`This property is listed in ${property.location}.`);
+  }
+  if (/amenit|feature|furnish|balcony|lift|pool|garden|wifi|wi-fi/.test(question)) {
+    replies.push(amenities.length ? `The listing mentions ${amenities.join(", ")}.` : "The listing doesn’t include amenity details.");
+  }
+  if (/park|garage|carport/.test(question)) {
+    replies.push(parking ? `The listing includes ${parking}.` : "Parking isn’t specified in the listing, so please check with the property contact.");
+  }
+  if (/visit|view|tour|see the property|appointment|schedule/.test(question)) {
+    replies.push("I can’t schedule a viewing from this preview. Please contact the property representative to arrange a suitable time.");
+  }
+  if (!replies.length) {
+    replies.push(`Thanks for asking. I can share details shown on the listing, but for anything that needs confirmation, please contact ${agentName} directly.`);
+  }
+  return replies.join(" ");
+}
+
+function sendPropertyChatPreviewMessage(form, body) {
+  const property = propertyChatProperty;
+  if (!property || String(property.id) !== String(form.dataset.conversationId)) return;
+  const conversation = getPropertyChatPreview(property);
+  const userMessage = {
+    id: ++propertyChatMessageSequence,
+    sender: "user",
+    senderName: "You",
+    body,
+    imageData: pendingChatImage?.dataUrl || "",
+    createdAt: new Date(),
+    status: "sent",
+    replyTo: pendingChatReply ? {
+      senderName: pendingChatReply.sender,
+      body: pendingChatReply.body,
+      hasImage: pendingChatReply.hasImage
+    } : null
+  };
+  conversation.messages.push(userMessage);
+  pendingChatImage = null;
+  pendingChatReply = null;
+  form.querySelector("#chat-message-input").value = "";
+  const imageInput = form.querySelector("#chat-image-input");
+  if (imageInput) imageInput.value = "";
+  renderPropertyChatPreview();
+
+  window.setTimeout(() => {
+    userMessage.status = "delivered";
+    if (propertyChatDialog.open && String(propertyChatProperty?.id) === String(property.id)) renderPropertyChatPreview();
+  }, 700);
+  window.setTimeout(() => {
+    userMessage.status = "seen";
+    if (propertyChatDialog.open && String(propertyChatProperty?.id) === String(property.id)) renderPropertyChatPreview();
+  }, 1800);
+  window.setTimeout(() => {
+    conversation.messages.push({
+      id: ++propertyChatMessageSequence,
+      sender: "agent",
+      senderName: conversation.agentName,
+      body: createPropertyChatReply(property, userMessage.body),
+      imageData: "",
+      createdAt: new Date(),
+      replyTo: {
+        senderName: "You",
+        body: userMessage.body,
+        hasImage: Boolean(userMessage.imageData)
+      }
+    });
+    if (propertyChatDialog.open && String(propertyChatProperty?.id) === String(property.id)) renderPropertyChatPreview();
+  }, 1400);
+}
+
+function updateChatInboxBadge(conversations) {
+  const link = document.querySelector("#chat-inbox-link");
+  if (!link) return;
+  const unread = conversations.reduce((total, conversation) => total + Number(conversation.unread_count || 0), 0);
+  link.innerHTML = `Chat Inbox${unread ? ` <span class="chat-nav-badge">${unread > 99 ? "99+" : unread}</span>` : ""}`;
+  link.setAttribute("aria-label", unread ? `Chat Inbox, ${unread} unread messages` : "Chat Inbox");
+}
+
+function renderChatConversationList(conversations, selectedId) {
+  const container = document.querySelector("#chat-conversation-list");
+  if (!container) return;
+  const scrollTop = container.scrollTop;
+  container.innerHTML = conversations.length
+    ? conversations.map((conversation) => {
+      const propertyThumbnail = conversation.property_image
+        || getProperty(`server-${conversation.property_id}`)?.image
+        || "";
+      const propertyImage = propertyThumbnail
+        ? `<img src="${escapeHTML(propertyThumbnail)}" alt="" loading="lazy">`
+        : '<span class="chat-property-placeholder" aria-hidden="true">HH</span>';
+      const preview = conversation.last_message || (conversation.last_message_is_image ? "[Image]" : "Start the conversation");
+      return `<a class="chat-conversation-card${String(conversation.id) === String(selectedId) ? " is-active" : ""}" href="#/chats/${encodeURIComponent(conversation.id)}" aria-current="${String(conversation.id) === String(selectedId) ? "page" : "false"}">
+        <span class="chat-property-image">${propertyImage}</span>
+        <span class="chat-conversation-copy"><strong>${escapeHTML(conversation.property_title)}</strong><small>${escapeHTML(conversation.other_person_name)} · ${escapeHTML(conversation.property_location)}</small><span>${escapeHTML(preview)}</span></span>
+        <span class="chat-conversation-meta">${conversation.last_message_at ? `<time>${escapeHTML(chatTimeLabel(conversation.last_message_at))}</time>` : ""}${Number(conversation.unread_count) ? `<b class="chat-unread-badge">${Number(conversation.unread_count) > 99 ? "99+" : Number(conversation.unread_count)}</b>` : ""}</span>
+      </a>`;
+    }).join("")
+    : '<p class="chat-list-empty">Your property conversations will appear here. Send an enquiry on a live listing to get started.</p>';
+  container.scrollTop = scrollTop;
+}
+
+function renderChatThread(conversation, messages, conversationId, propertyModal = false) {
+  const thread = document.querySelector(propertyModal ? "#property-chat-thread" : "#chat-thread");
+  if (!thread) return;
+  if (!conversation) {
+    thread.innerHTML = '<div class="chat-empty-state"><span aria-hidden="true">⌂</span><h2>Conversation unavailable</h2><p>This conversation may have been removed or is not available to your account.</p></div>';
+    return;
+  }
+  const oldTranscript = thread.querySelector(".chat-message-list");
+  const wasNearBottom = !oldTranscript || oldTranscript.scrollHeight - oldTranscript.scrollTop - oldTranscript.clientHeight < 100;
+  const oldInput = thread.querySelector("#chat-message-input");
+  const draft = oldInput ? oldInput.value : "";
+  const hadFocus = document.activeElement === oldInput;
+  const selectionStart = hadFocus ? oldInput.selectionStart : null;
+  const selectionEnd = hadFocus ? oldInput.selectionEnd : null;
+  const ownerInitials = String(conversation.other_person_name || "Owner")
+    .split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+  const propertyRoute = `#/property/server-${encodeURIComponent(conversation.property_id)}`;
+  const propertyThumbnail = conversation.property_image
+    || getProperty(`server-${conversation.property_id}`)?.image
+    || "";
+  thread.innerHTML = `<header class="chat-thread-header${propertyModal ? " property-chat-thread-header" : ""}">
+    ${propertyModal
+      ? `<span class="property-chat-owner-avatar" aria-hidden="true">${escapeHTML(ownerInitials || "HH")}</span>`
+      : '<a class="chat-back-to-inbox" href="#/chats" aria-label="Back to conversations">←</a>'}
+    <a class="chat-thread-property-image" href="${propertyRoute}">${propertyThumbnail
+      ? `<img src="${escapeHTML(propertyThumbnail)}" alt="">`
+      : '<span aria-hidden="true">HH</span>'}</a>
+    <div><h2>${escapeHTML(conversation.other_person_name)}</h2><p><a href="${propertyRoute}">${escapeHTML(conversation.property_title)}</a> · ${escapeHTML(conversation.property_location)}</p></div>
+    ${propertyModal
+      ? '<button class="property-chat-close" type="button" data-action="close-property-chat" aria-label="Close property chat">×</button>'
+      : `<a class="chat-property-link" href="${propertyRoute}">View property</a>`}
+  </header>
+  <div class="chat-message-list" id="chat-message-list" role="log" aria-live="polite" aria-relevant="additions text">
+    ${messages.length ? messages.map((message) => {
+      const own = Number(message.sender_user_id) === Number(authenticatedSessionUser?.id);
+      const ticks = message.status === "seen" ? "✓✓" : message.status === "delivered" ? "✓✓" : "✓";
+      const statusText = message.status === "seen" ? "Seen" : message.status === "delivered" ? "Delivered" : "Sent";
+      return `<article class="chat-message-bubble${own ? " is-own-message" : ""}" data-message-id="${message.id}">
+        <strong class="chat-sender-name">${escapeHTML(own ? authenticatedSessionUser?.name || "You" : message.sender_name)}</strong>
+        ${message.reply_to ? `<div class="chat-reply-quote"><strong>${escapeHTML(message.reply_to.sender_name)}</strong><span>${escapeHTML(message.reply_to.body || (message.reply_to.has_image ? "Image attachment" : ""))}</span></div>` : ""}
+        ${message.attachment_url ? `<a class="chat-shared-image-link" href="${escapeHTML(`${API_BASE_URL}${message.attachment_url}`)}" target="_blank" rel="noopener"><img class="chat-shared-image" crossorigin="use-credentials" src="${escapeHTML(`${API_BASE_URL}${message.attachment_url}`)}" alt="Image shared in chat" loading="lazy"></a>` : ""}
+        ${message.body ? `<p>${escapeHTML(message.body)}</p>` : ""}
+        <footer><time>${escapeHTML(chatTimeLabel(message.created_at))}</time><button type="button" class="chat-reply-button" data-action="reply-chat-message" data-id="${message.id}" data-sender="${escapeHTML(message.sender_name)}" data-body="${escapeHTML(message.body || "")}" data-has-image="${Boolean(message.attachment_url)}">Reply</button>${own ? `<span class="chat-message-status${message.status === "seen" ? " is-seen" : ""}" aria-label="${statusText}">${ticks}<small>${statusText}</small></span>` : ""}</footer>
+      </article>`;
+    }).join("") : '<p class="chat-history-empty">Say hello to start your conversation.</p>'}
+  </div>
+  ${pendingChatReply ? `<div class="chat-reply-preview" id="chat-reply-preview"><span>Replying to <strong>${escapeHTML(pendingChatReply.sender)}</strong><small>${escapeHTML(pendingChatReply.body || (pendingChatReply.hasImage ? "Image attachment" : ""))}</small></span><button type="button" data-action="cancel-chat-reply" aria-label="Cancel reply">×</button></div>` : ""}
+  <div class="chat-image-preview" id="chat-image-preview" ${pendingChatImage ? "" : "hidden"}>${pendingChatImage ? `<img src="${escapeHTML(pendingChatImage.dataUrl)}" alt="Selected image preview"><span>${escapeHTML(pendingChatImage.name)}</span><button type="button" class="chat-remove-image" data-action="remove-chat-image" aria-label="Remove selected image">×</button>` : ""}</div>
+  <form class="chat-message-composer" id="chat-message-form" data-conversation-id="${escapeHTML(conversationId)}" data-chat-context="${propertyModal ? "property" : "inbox"}">
+    <label class="chat-attachment-button" for="chat-image-input" title="Attach an image" aria-label="Attach an image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5l8-8a4.25 4.25 0 0 1 6 6l-8 8a2.5 2.5 0 0 1-3.5-3.5l7-7"/><path d="m6.8 17.2 9.4-9.4"/></svg></label>
+    <input class="visually-hidden" id="chat-image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" aria-label="Choose an image to share">
+    <label class="visually-hidden" for="chat-message-input">Write a message</label>
+    <textarea id="chat-message-input" name="body" maxlength="2000" rows="1" placeholder="Write a message…" autocomplete="off">${escapeHTML(draft)}</textarea>
+    <button class="chat-send-button" type="submit">Send</button>
+  </form>
+  <p class="chat-upload-help">PNG, JPEG, WebP or GIF · up to 5 MB</p>`;
+
+  if (wasNearBottom) {
+    const transcript = document.querySelector("#chat-message-list");
+    transcript.scrollTop = transcript.scrollHeight;
+  }
+  const input = document.querySelector("#chat-message-input");
+  if (hadFocus && input) {
+    input.focus();
+    input.setSelectionRange(selectionStart, selectionEnd);
+  } else if (propertyModal && !oldTranscript && input) {
+    input.focus();
+  }
+}
+
+function closePropertyChat() {
+  propertyChatProperty = null;
+  pendingChatImage = null;
+  pendingChatReply = null;
+  if (propertyChatDialog.open) propertyChatDialog.close();
+}
+
+function openPropertyChat(property) {
+  if (!property) return;
+  propertyChatProperty = property;
+  pendingChatImage = null;
+  pendingChatReply = null;
+  if (!propertyChatDialog.open) propertyChatDialog.showModal();
+  getPropertyChatPreview(property);
+  renderPropertyChatPreview();
+}
+
+function notifyIncomingChatMessage(conversation, message) {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const preview = message.body || (message.attachment_url ? "Shared an image" : "Sent you a message");
+  new Notification(`New message from ${message.sender_name}`, {
+    body: `${conversation.property_title}: ${preview.slice(0, 120)}`,
+    tag: `homehub-chat-${conversation.id}`
+  });
+}
+
+async function refreshChatScreen(conversationId) {
+  if (chatRefreshBusy) return;
+  chatRefreshBusy = true;
+  try {
+    const conversations = await apiRequest("/users/me/conversations");
+    if (window.location.hash !== `#/chats${conversationId ? `/${conversationId}` : ""}`) return;
+    authenticatedSessionUser = authenticatedSessionUser || (await apiRequest("/auth/me")).user;
+    updateChatInboxBadge(conversations);
+    renderChatConversationList(conversations, conversationId);
+    if (!conversationId) {
+      if (chatInboxInitialized) {
+        conversations.forEach((conversation) => {
+          const previousId = chatInboxMessageIds.get(String(conversation.id)) || 0;
+          if (Number(conversation.last_message_id) > previousId
+            && Number(conversation.last_message_sender_user_id) !== Number(authenticatedSessionUser.id)) {
+            notifyIncomingChatMessage(conversation, {
+              sender_name: conversation.other_person_name,
+              body: conversation.last_message,
+              attachment_url: conversation.last_message_is_image
+            });
+          }
+        });
+      }
+      conversations.forEach((conversation) => chatInboxMessageIds.set(String(conversation.id), Number(conversation.last_message_id) || 0));
+      chatInboxInitialized = true;
+    }
+    if (!conversationId) return;
+    const conversation = conversations.find((item) => String(item.id) === String(conversationId));
+    if (!conversation) {
+      renderChatThread(null, [], conversationId);
+      return;
+    }
+    const messages = await apiRequest(`/conversations/${encodeURIComponent(conversationId)}/messages`);
+    if (window.location.hash !== `#/chats/${conversationId}`) return;
+    const latestId = messages.reduce((latest, message) => Math.max(latest, Number(message.id)), 0);
+    if (chatLastMessageId) {
+      messages.filter((message) => Number(message.id) > chatLastMessageId
+        && Number(message.sender_user_id) !== Number(authenticatedSessionUser.id))
+        .forEach((message) => notifyIncomingChatMessage(conversation, message));
+    }
+    chatLastMessageId = Math.max(chatLastMessageId, latestId);
+    renderChatThread(conversation, messages, conversationId);
+  } catch (error) {
+    if (window.location.hash !== `#/chats${conversationId ? `/${conversationId}` : ""}`) return;
+    const list = document.querySelector("#chat-conversation-list");
+    if (error.status === 401) {
+      if (list) {
+        sessionStorage.setItem("homehub-return-after-login", conversationId ? `chats/${conversationId}` : "chats");
+        list.innerHTML = '<p class="chat-list-empty">Sign in to view your property conversations. <a class="inline-link" href="#/login">Sign in</a></p>';
+      }
+      if (conversationId) {
+        const thread = document.querySelector("#chat-thread");
+        if (thread) thread.innerHTML = '<div class="chat-empty-state"><h2>Sign in to continue</h2><p>Your conversations are private to your HomeHub account.</p><a class="primary-button" href="#/login">Sign in</a></div>';
+      }
+    } else {
+      if (list) list.innerHTML = `<p class="security-notice">${escapeHTML(error.message)}</p>`;
+      if (conversationId) {
+        const thread = document.querySelector("#chat-thread");
+        if (thread) thread.innerHTML = `<div class="chat-empty-state"><h2>Chat could not load</h2><p>${escapeHTML(error.message)}</p></div>`;
+      }
+    }
+  } finally {
+    chatRefreshBusy = false;
+  }
+}
+
+function renderChatInbox(conversationId = "") {
+  stopChatPolling();
+  chatLastMessageId = 0;
+  chatInboxMessageIds = new Map();
+  chatInboxInitialized = false;
+  pendingChatImage = null;
+  pendingChatReply = null;
+  const selected = Boolean(conversationId);
+  renderPageShell("Chat Inbox", "Your property enquiries and conversations, all in one place.", `
+    <div class="chat-inbox-toolbar"><p>Chat directly with buyers, property owners, and agents.</p>
+      <button class="secondary-button" type="button" data-action="enable-chat-notifications">Enable notifications</button>
+    </div>
+    <div class="chat-inbox-layout${selected ? " has-active-chat" : ""}">
+      <aside class="chat-inbox-sidebar" aria-label="Your conversations"><h2>Conversations</h2><div class="chat-conversation-list" id="chat-conversation-list"><p class="helper-note">Loading conversations…</p></div></aside>
+      <section class="chat-thread" id="chat-thread" aria-label="Conversation">${selected ? '<p class="helper-note">Loading conversation…</p>' : '<div class="chat-empty-state"><span aria-hidden="true">⌂</span><h2>Your next good conversation starts here</h2><p>Choose a conversation or enquire about a property to message its owner.</p><a class="primary-button" href="#/listings">Explore properties</a></div>'}</section>
+    </div>`, { showPrototypeWarning: false, eyebrow: "HomeHub · Messages" });
+  if (typeof Notification === "undefined" || Notification.permission === "granted") {
+    document.querySelector('[data-action="enable-chat-notifications"]').hidden = true;
+  }
+  void refreshChatScreen(conversationId);
+  chatRefreshTimer = window.setInterval(() => void refreshChatScreen(conversationId), selected ? 3000 : 7000);
+}
+
+function resumeAfterAuthentication(defaultRoute) {
+  const returnRoute = sessionStorage.getItem("homehub-return-after-login");
+  const pendingEnquiryText = sessionStorage.getItem("homehub-pending-enquiry");
+  sessionStorage.removeItem("homehub-return-after-login");
+  sessionStorage.removeItem("homehub-pending-enquiry");
+  if (!pendingEnquiryText) {
+    const resumeRoute = returnRoute && (
+      returnRoute.startsWith("chats") || (
+        returnRoute.startsWith("property/")
+        && sessionStorage.getItem("homehub-pending-property-chat")
+      )
+    ) ? returnRoute : defaultRoute;
+    navigate(resumeRoute);
+    return;
+  }
+  let enquiry;
+  try {
+    enquiry = JSON.parse(pendingEnquiryText);
+  } catch (error) {
+    console.error("Could not restore the pending property enquiry.", error);
+    navigate("chats");
+    showToast("Your sign-in worked, but the enquiry could not be restored. Please send it again.", "error");
+    return;
+  }
+  apiRequest("/inquiries", {
+    method: "POST",
+    body: JSON.stringify(enquiry)
+  }).then((result) => {
+    navigate(`chats/${encodeURIComponent(result.conversation_id)}`);
+    showToast("Your enquiry has been sent.");
+  }).catch((error) => {
+    navigate("chats");
+    showToast(`Your account is ready, but the enquiry could not be sent: ${error.message}`, "error");
+  });
+}
+
+async function submitChatMessage(form) {
+  const messageInput = form.querySelector("#chat-message-input");
+  const body = messageInput.value.trim();
+  if (!body && !pendingChatImage) {
+    messageInput.focus();
+    return;
+  }
+  const sendButton = form.querySelector(".chat-send-button");
+  if (sendButton.disabled) return;
+  if (form.dataset.chatContext === "local-preview") {
+    sendPropertyChatPreviewMessage(form, body);
+    sendButton.disabled = false;
+    return;
+  }
+  sendButton.disabled = true;
+  try {
+    await apiRequest(`/conversations/${encodeURIComponent(form.dataset.conversationId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        body,
+        image_data: pendingChatImage ? pendingChatImage.dataUrl : null,
+        reply_to_message_id: pendingChatReply?.id || null
+      })
+    });
+    pendingChatImage = null;
+    pendingChatReply = null;
+    const activeForm = document.querySelector("#chat-message-form");
+    if (activeForm?.dataset.conversationId === form.dataset.conversationId) {
+      activeForm.querySelector("#chat-message-input").value = "";
+      activeForm.querySelector("#chat-image-input").value = "";
+    }
+    showToast("Message sent.");
+    await refreshChatScreen(form.dataset.conversationId);
+  } catch (error) {
+    showToast(`Message could not be sent: ${error.message}`, "error");
+  } finally {
+    sendButton.disabled = false;
+  }
 }
 
 function renderMap() {
-  renderPageShell("Map explorer", "View the Kerala regional map.", `
-    <section class="regional-map-card" aria-labelledby="regional-map-title">
-      <h2 id="regional-map-title">Kerala Regional Map</h2>
-      <img src="assets/Kerala%20Map.jpg" alt="Static map of Kerala and its districts">
-      <p>This is a static reference image. It does not show live property locations.</p>
+  const places = [
+    { district: "Kasaragod", name: "Kasaragod", x: 21, y: 10 },
+    { district: "Kasaragod", name: "Bekal", x: 19, y: 13 },
+    { district: "Kannur", name: "Kannur", x: 33, y: 19 },
+    { district: "Kannur", name: "Thalassery", x: 31, y: 22 },
+    { district: "Wayanad", name: "Kalpetta", x: 50, y: 25 },
+    { district: "Wayanad", name: "Sulthan Bathery", x: 58, y: 27 },
+    { district: "Kozhikode", name: "Kozhikode", x: 40, y: 31 },
+    { district: "Kozhikode", name: "Vadakara", x: 37, y: 28 },
+    { district: "Malappuram", name: "Malappuram", x: 50, y: 38 },
+    { district: "Malappuram", name: "Tirur", x: 45, y: 40 },
+    { district: "Palakkad", name: "Palakkad", x: 62, y: 44 },
+    { district: "Palakkad", name: "Ottapalam", x: 57, y: 46 },
+    { district: "Thrissur", name: "Thrissur", x: 54, y: 51 },
+    { district: "Thrissur", name: "Guruvayur", x: 49, y: 48 },
+    { district: "Ernakulam", name: "Kochi", x: 65, y: 61 },
+    { district: "Ernakulam", name: "Aluva", x: 66, y: 57 },
+    { district: "Idukki", name: "Idukki", x: 80, y: 62 },
+    { district: "Idukki", name: "Munnar", x: 83, y: 57 },
+    { district: "Kottayam", name: "Kottayam", x: 66, y: 68 },
+    { district: "Alappuzha", name: "Alappuzha", x: 62, y: 72 },
+    { district: "Pathanamthitta", name: "Pathanamthitta", x: 78, y: 74 },
+    { district: "Kollam", name: "Kollam", x: 70, y: 82 },
+    { district: "Kollam", name: "Punalur", x: 78, y: 84 },
+    { district: "Thiruvananthapuram", name: "Thiruvananthapuram", x: 77, y: 92 },
+    { district: "Thiruvananthapuram", name: "Varkala", x: 68, y: 88 }
+  ];
+  const districts = [...new Set(places.map((place) => place.district))];
+  const districtOptions = districts.map((district) => `<option value="${escapeHTML(district)}">${escapeHTML(district)}</option>`).join("");
+  const placeOptions = places.map((place) => `<option value="${escapeHTML(place.name)}"></option>`).join("");
+
+  renderPageShell("Map explorer", "Explore Kerala districts and places.", `
+    <section class="regional-map-explorer" aria-label="Kerala map and location filters">
+      <form class="regional-map-filters" id="regional-map-filters">
+        <label for="map-district">District</label>
+        <select id="map-district" name="district">
+          <option value="">Select a district</option>
+          ${districtOptions}
+        </select>
+        <label for="map-place">Search for a place</label>
+        <input id="map-place" name="place" type="search" list="map-place-options" placeholder="e.g. Kochi">
+        <datalist id="map-place-options">${placeOptions}</datalist>
+        <button class="primary-button" type="submit">Find place</button>
+        <p id="map-location-status" class="regional-map-status" aria-live="polite">Choose a district or search for a place to show a pin.</p>
+      </form>
+      <div class="regional-map-view">
+        <div class="regional-map-viewport" id="regional-map-viewport">
+          <div class="regional-map-canvas" id="regional-map-canvas">
+            <img src="assets/Kerala%20Map.jpg" alt="Map showing all 14 districts of Kerala">
+            <button class="regional-map-pin" id="regional-map-pin" type="button" aria-label="Show place name" hidden>
+              <span class="regional-map-pin-label" id="regional-map-pin-label" hidden></span>
+            </button>
+          </div>
+          <div class="regional-map-zoom" aria-label="Map zoom controls">
+            <button type="button" id="regional-map-zoom-in" aria-label="Zoom in">+</button>
+            <button type="button" id="regional-map-zoom-out" aria-label="Zoom out">−</button>
+          </div>
+        </div>
+      </div>
     </section>`);
+
+  const form = document.querySelector("#regional-map-filters");
+  const districtSelect = document.querySelector("#map-district");
+  const placeInput = document.querySelector("#map-place");
+  const status = document.querySelector("#map-location-status");
+  const canvas = document.querySelector("#regional-map-canvas");
+  const pin = document.querySelector("#regional-map-pin");
+  const pinLabel = document.querySelector("#regional-map-pin-label");
+  let zoom = 1;
+
+  function showMapPin(place) {
+    pin.style.left = `${place.x}%`;
+    pin.style.top = `${place.y}%`;
+    pin.setAttribute("aria-label", `Show place name: ${place.name}`);
+    pinLabel.textContent = place.name;
+    pin.hidden = false;
+    pinLabel.hidden = true;
+    status.textContent = `Showing ${place.name}${place.district !== place.name ? `, ${place.district}` : ""}. Click the pin to see its name.`;
+  }
+
+  districtSelect.addEventListener("change", () => {
+    const district = districtSelect.value;
+    if (!district) {
+      pin.hidden = true;
+      pinLabel.hidden = true;
+      status.textContent = "Choose a district or search for a place to show a pin.";
+      return;
+    }
+    placeInput.value = "";
+    showMapPin(places.find((place) => place.district === district));
+  });
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const query = placeInput.value.trim().toLocaleLowerCase();
+    const place = places.find((item) => item.name.toLocaleLowerCase() === query);
+    if (!place) {
+      status.textContent = "Choose a place from the suggestions or select a district.";
+      pin.hidden = true;
+      return;
+    }
+    districtSelect.value = "";
+    showMapPin(place);
+  });
+
+  pin.addEventListener("click", () => {
+    pinLabel.hidden = !pinLabel.hidden;
+  });
+
+  document.querySelector("#regional-map-zoom-in").addEventListener("click", () => {
+    zoom = Math.min(zoom + 0.25, 2.5);
+    canvas.style.transform = `scale(${zoom})`;
+  });
+  document.querySelector("#regional-map-zoom-out").addEventListener("click", () => {
+    zoom = Math.max(zoom - 0.25, 1);
+    canvas.style.transform = `scale(${zoom})`;
+  });
 }
 
 function renderVisits(propertyId = "") {
@@ -1684,7 +2360,7 @@ function ownerListingForm(property = {}) {
 function renderLoginPage(admin = false) {
   renderPageShell(admin ? "Administrator sign in" : "Welcome back", admin
     ? "Sign in with an administrator account configured by the server owner."
-    : "Sign in to manage your listings, saved properties, enquiries, and profile.", `
+    : "Sign in to your one HomeHub account to switch between Buyer, Seller, and Renter modes.", `
     <form id="login-form" class="form-card stacked-form auth-card" data-admin="${admin}">
       <label>Email<input name="email" type="email" autocomplete="username" required></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
@@ -1695,25 +2371,28 @@ function renderLoginPage(admin = false) {
 }
 
 function renderSignupPage() {
-  renderPageShell("Create your HomeHub account", "Sign up as a buyer, seller, or tenant. Public signup never grants administrator access.", `
+  renderPageShell("Create your HomeHub account", "One account for buying, selling, and renting. Switch modes any time from your dashboard.", `
     <form id="signup-form" class="form-card stacked-form auth-card">
-      <label>Full name<input name="name" minlength="2" maxlength="120" autocomplete="name" required></label>
+      <label>Name<input name="name" minlength="2" maxlength="120" autocomplete="name" required></label>
       <label>Email<input name="email" type="email" maxlength="254" autocomplete="email" required></label>
       <label>Password<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><small>Use at least 12 characters.</small></label>
-      <label>Account type<select name="accountType"><option value="buyer">Buyer</option><option value="seller">Seller</option><option value="tenant">Tenant</option></select></label>
-      <label>Phone<input name="phone" type="tel" maxlength="20" autocomplete="tel"></label>
-      <label>WhatsApp number<input name="whatsappNumber" type="tel" maxlength="20"></label>
+      <label>Account type
+        <select name="activeRole" required>
+          <option value="buyer" selected>Buyer</option>
+          <option value="seller">Seller</option>
+          <option value="renter">Renter</option>
+        </select>
+        <small>This selects your starting mode. Your one account can switch to all three roles.</small>
+      </label>
       <button class="primary-button" type="submit">Create account</button><p class="form-message" aria-live="polite"></p>
       <p>Already registered? <a class="inline-link" href="#/login">Sign in</a>.</p>
     </form>`, { showPrototypeWarning: false });
 }
 
 function renderUserDashboard() {
-  renderPageShell("Your HomeHub dashboard", "Manage your listings, saved properties, enquiries, and account settings.", `
-    <div class="dashboard-tabs" role="tablist" aria-label="Dashboard sections">
-      ${["listings", "saved", "inquiries", "profile"].map((tab, index) => `<button type="button" role="tab" aria-selected="${index === 0}" data-action="dashboard-tab" data-dashboard-tab="${tab}">${["My listings", "Saved properties", "My inquiries", "Profile settings"][index]}</button>`).join("")}
-      <button class="secondary-button" type="button" data-action="logout">Sign out</button>
-    </div>
+  renderPageShell("Your HomeHub dashboard", "One profile for buying, selling, and renting. Switch modes without signing out.", `
+    <div class="dashboard-role-switch" id="dashboard-role-switch" aria-label="Your HomeHub roles"></div>
+    <div class="dashboard-tabs" id="dashboard-tabs" role="tablist" aria-label="Dashboard sections"></div>
     <div id="user-dashboard-content"><p class="helper-note">Loading your account…</p></div>`, { showPrototypeWarning: false, eyebrow: "HomeHub · Your account" });
   apiRequest("/auth/me").then(async ({ user }) => {
     if (window.location.hash !== "#/dashboard") return;
@@ -1722,16 +2401,22 @@ function renderUserDashboard() {
       navigate("admin");
       return;
     }
+    user.roles = user.roles || [user.account_type === "tenant" ? "renter" : user.account_type || "buyer"];
+    user.active_role = user.roles.includes(user.active_role) ? user.active_role : user.roles[0];
     try {
-      const [listings, inquiries, savedProperties] = await Promise.all([
-        apiRequest("/users/me/listings"),
+      const [listings, inquiries, savedProperties, sellerInquiries, conversations] = await Promise.all([
+        user.roles.includes("seller") ? apiRequest("/users/me/listings") : Promise.resolve([]),
         apiRequest("/users/me/inquiries"),
-        apiRequest("/users/me/wishlist")
+        apiRequest("/users/me/wishlist"),
+        user.roles.includes("seller") ? apiRequest("/users/me/listing-inquiries") : Promise.resolve([]),
+        apiRequest("/users/me/conversations")
       ]);
       if (window.location.hash !== "#/dashboard") return;
       updateBackendWishlist(savedProperties);
-      dashboardData = { user, listings, inquiries };
-      renderDashboardTab("listings");
+      dashboardData = { user, listings, inquiries, sellerInquiries, conversations };
+      updateChatInboxBadge(conversations);
+      renderDashboardNavigation(user.active_role);
+      renderDashboardTab(defaultDashboardTab(user.active_role));
     } catch (error) {
       if (window.location.hash === "#/dashboard") {
         document.querySelector("#user-dashboard-content").innerHTML = `<p class="security-notice">${escapeHTML(error.message)}</p>`;
@@ -1742,12 +2427,32 @@ function renderUserDashboard() {
   });
 }
 
+function defaultDashboardTab(role) {
+  return role === "seller" ? "listings" : "saved";
+}
+
+function dashboardTabsForRole(role) {
+  if (role === "seller") return [["listings", "My listings"], ["seller-inquiries", "Property enquiries"], ["chats", "Chat Inbox"], ["profile", "Profile settings"]];
+  if (role === "renter") return [["saved", "Saved rentals"], ["inquiries", "Rental enquiries"], ["chats", "Chat Inbox"], ["profile", "Rental preferences"]];
+  return [["saved", "Saved properties"], ["inquiries", "My enquiries"], ["chats", "Chat Inbox"], ["profile", "Profile settings"]];
+}
+
+function renderDashboardNavigation(selectedTab) {
+  if (!dashboardData) return;
+  const { user } = dashboardData;
+  const roleLabels = { buyer: "Buyer", seller: "Seller", renter: "Renter" };
+  const roleSwitch = document.querySelector("#dashboard-role-switch");
+  roleSwitch.innerHTML = `<span>Switch mode</span>${user.roles.map((role) => `<button type="button" data-action="activate-role" data-role="${escapeHTML(role)}" aria-pressed="${role === user.active_role}">${roleLabels[role]}</button>`).join("")}`;
+  const tabs = dashboardTabsForRole(user.active_role);
+  const tabList = document.querySelector("#dashboard-tabs");
+  tabList.innerHTML = `${tabs.map(([tab, label]) => `<button type="button" role="tab" aria-selected="${tab === selectedTab}" data-action="dashboard-tab" data-dashboard-tab="${tab}">${label}${tab === "chats" && dashboardData.conversations.some((conversation) => Number(conversation.unread_count) > 0) ? ` <span class="chat-nav-badge">${dashboardData.conversations.reduce((total, conversation) => total + Number(conversation.unread_count || 0), 0)}</span>` : ""}</button>`).join("")}<button class="secondary-button" type="button" data-action="logout">Sign out</button>`;
+}
+
 function renderDashboardTab(tab) {
   const content = document.querySelector("#user-dashboard-content");
   if (!content || !dashboardData) return;
-  document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {
-    button.setAttribute("aria-selected", String(button.dataset.dashboardTab === tab));
-  });
+  if (!dashboardTabsForRole(dashboardData.user.active_role).some(([key]) => key === tab)) tab = defaultDashboardTab(dashboardData.user.active_role);
+  renderDashboardNavigation(tab);
   if (tab === "listings") {
     const listings = dashboardData.listings;
     content.innerHTML = `<section role="tabpanel"><div class="dashboard-topline"><h2>My listings</h2><a class="primary-button" href="#/sell">+ List a property</a></div>
@@ -1764,12 +2469,22 @@ function renderDashboardTab(tab) {
         <button class="danger-button" type="button" data-action="user-delete-listing" data-id="${property.id}">Delete</button>
       </article>`).join("")}</div>` : '<p class="empty-state">You have no listings yet. Use “List a property” to submit one for review.</p>'}
     </section>`;
+  } else if (tab === "chats") {
+    const unread = dashboardData.conversations.reduce((total, conversation) => total + Number(conversation.unread_count || 0), 0);
+    content.innerHTML = `<section class="chat-dashboard-card" role="tabpanel"><div><p class="eyebrow">PROPERTY MESSAGES</p><h2>Your Chat Inbox</h2><p>${unread ? `You have ${unread} unread message${unread === 1 ? "" : "s"}.` : "Keep every property conversation in one place."}</p></div><a class="primary-button" href="#/chats">Open Chat Inbox</a></section>`;
   } else if (tab === "saved") {
-    const saved = getProperties().filter((property) => wishlistedPropertyIds.has(String(property.id)));
-    content.innerHTML = `<section role="tabpanel"><h2>Saved properties</h2><p class="helper-note">Backend listings are saved to your account. Sample listings stay in this browser.</p>
+    const activeRole = dashboardData.user.active_role;
+    const purpose = activeRole === "renter" ? "Rent" : "Buy";
+    const saved = getProperties().filter((property) => wishlistedPropertyIds.has(String(property.id)) && property.purpose === purpose);
+    content.innerHTML = `<section role="tabpanel"><div class="dashboard-topline"><div><h2>${activeRole === "renter" ? "Saved rentals" : "Saved properties"}</h2><p class="helper-note">Saved to your account across your devices.</p></div><a class="primary-button" href="${activeRole === "renter" ? "#/rent" : "#/buy"}">Browse ${activeRole === "renter" ? "rentals" : "homes for sale"}</a></div>
       <div class="property-grid app-property-grid" id="dashboard-saved-grid"></div>
-      <p class="empty-state"${saved.length ? " hidden" : ""}>You have no saved properties in this browser.</p></section>`;
+      <p class="empty-state"${saved.length ? " hidden" : ""}>You have no saved ${activeRole === "renter" ? "rentals" : "properties"} yet.</p></section>`;
     renderCards(document.querySelector("#dashboard-saved-grid"), saved);
+  } else if (tab === "seller-inquiries") {
+    const inquiries = dashboardData.sellerInquiries;
+    content.innerHTML = `<section role="tabpanel"><h2>Property enquiries</h2>${inquiries.length
+      ? `<div class="activity-list">${inquiries.map((inquiry) => `<article class="activity-card"><div><h3>${escapeHTML(inquiry.property_title)}</h3><p>${escapeHTML(inquiry.location)}</p><p>${escapeHTML(inquiry.buyer_name)} · <a class="inline-link" href="mailto:${escapeHTML(inquiry.buyer_email)}">${escapeHTML(inquiry.buyer_email)}</a></p><p>${escapeHTML(inquiry.message)}</p><small>${escapeHTML(inquiry.created_at)}</small></div><label class="dashboard-status-field">Status<select data-inquiry-status="${inquiry.id}">${["New", "Reviewed", "Resolved"].map((status) => `<option value="${status}"${inquiry.status === status ? " selected" : ""}>${status}</option>`).join("")}</select></label></article>`).join("")}</div>`
+      : '<p class="empty-state">No enquiries have arrived for your listings yet.</p>'}</section>`;
   } else if (tab === "inquiries") {
     const inquiries = dashboardData.inquiries;
     content.innerHTML = `<section role="tabpanel"><h2>My inquiries</h2>${inquiries.length
@@ -1777,12 +2492,23 @@ function renderDashboardTab(tab) {
       : '<p class="empty-state">No inquiries have been submitted from this account yet.</p>'}</section>`;
   } else {
     const user = dashboardData.user;
+    const preferences = user.rental_preferences || {};
     content.innerHTML = `<section role="tabpanel" class="profile-settings"><h2>Profile settings</h2>
       <form id="profile-form" class="form-card stacked-form">
         <label>Name<input name="name" value="${escapeHTML(user.name)}" minlength="2" required></label>
         <label>Phone<input name="phone" type="tel" value="${escapeHTML(user.phone || "")}"></label>
         <label>WhatsApp<input name="whatsappNumber" type="tel" value="${escapeHTML(user.whatsapp_number || "")}"></label>
         <label>Email<input name="email" type="email" value="${escapeHTML(user.email)}" required></label>
+        ${user.roles.includes("renter") ? `<fieldset class="rental-preferences">
+          <legend>Rental preferences</legend>
+          <label>Preferred areas<input name="rentalLocations" value="${escapeHTML((preferences.locations || []).join(", "))}" placeholder="e.g. Kakkanad, Ernakulam"></label>
+          <div class="form-grid">
+            <label>Minimum monthly budget (₹)<input name="rentalBudgetMin" type="number" min="0" value="${escapeHTML(preferences.budget_min ?? "")}"></label>
+            <label>Maximum monthly budget (₹)<input name="rentalBudgetMax" type="number" min="0" value="${escapeHTML(preferences.budget_max ?? "")}"></label>
+            <label>Bedrooms<input name="rentalBedrooms" type="number" min="0" max="30" value="${escapeHTML(preferences.bedrooms ?? "")}"></label>
+            <label>Property type<input name="rentalPropertyType" maxlength="80" value="${escapeHTML(preferences.property_type || "")}" placeholder="Any type"></label>
+          </div>
+        </fieldset>` : ""}
         <button class="primary-button" type="submit">Save profile</button><p class="form-message" aria-live="polite"></p>
       </form>
       <form id="password-form" class="form-card stacked-form">
@@ -1944,6 +2670,9 @@ function renderQuickView(id) {
 
 function routePage() {
   const [route = "home", id] = routeParts();
+  if (propertyChatDialog.open) closePropertyChat();
+  stopChatPolling();
+  menuToggle.hidden = route !== "home";
   if (route === "home") {
     lastViewedPropertyId = null;
     pageView.hidden = true;
@@ -1969,6 +2698,7 @@ function routePage() {
   else if (route === "login") renderLoginPage(false);
   else if (route === "signup") renderSignupPage();
   else if (route === "dashboard") renderUserDashboard();
+  else if (route === "chats") renderChatInbox(id);
   else if (route === "admin" && id === "login") renderLoginPage(true);
   else if (route === "property") renderDetails(id);
   else if (route === "map") renderMap();
@@ -2089,6 +2819,14 @@ dialogCloseButton.addEventListener("click", () => propertyDialog.close());
 propertyDialog.addEventListener("click", (event) => {
   if (event.target === propertyDialog) propertyDialog.close();
 });
+propertyChatDialog.addEventListener("close", () => {
+  propertyChatProperty = null;
+  pendingChatImage = null;
+  pendingChatReply = null;
+});
+propertyChatDialog.addEventListener("click", (event) => {
+  if (event.target === propertyChatDialog) closePropertyChat();
+});
 menuToggle.addEventListener("click", () => {
   const open = menuToggle.getAttribute("aria-expanded") === "true";
   menuToggle.setAttribute("aria-expanded", String(!open));
@@ -2100,6 +2838,11 @@ mainNavigation.addEventListener("click", (event) => {
   if (event.target.closest("a")) closeMobileNavigation();
 });
 window.addEventListener("hashchange", routePage);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || !event.target.matches("#chat-message-input")) return;
+  event.preventDefault();
+  event.target.form.requestSubmit();
+});
 window.addEventListener("storage", (event) => {
   if (event.key !== storageKeys.wishlist) return;
   wishlistedPropertyIds.clear();
@@ -2113,7 +2856,46 @@ document.addEventListener("click", (event) => {
   if (!actionButton) return;
   const { action, id } = actionButton.dataset;
 
-  if (action === "logout") {
+  if (action === "enable-chat-notifications") {
+    if (typeof Notification === "undefined") {
+      showToast("Desktop notifications are not supported by this browser.", "error");
+    } else {
+      Notification.requestPermission().then((permission) => {
+        actionButton.hidden = permission === "granted";
+        if (permission === "granted") showToast("Chat notifications are enabled.");
+        else showToast("Notifications were not enabled.", "error");
+      }).catch((error) => showToast(`Notifications could not be enabled: ${error.message}`, "error"));
+    }
+  } else if (action === "remove-chat-image") {
+    pendingChatImage = null;
+    const preview = document.querySelector("#chat-image-preview");
+    if (preview) {
+      preview.hidden = true;
+      preview.innerHTML = "";
+    }
+    const fileInput = document.querySelector("#chat-image-input");
+    if (fileInput) fileInput.value = "";
+  } else if (action === "reply-chat-message") {
+    pendingChatReply = {
+      id: Number(id),
+      sender: actionButton.dataset.sender || "Message",
+      body: actionButton.dataset.body || "",
+      hasImage: actionButton.dataset.hasImage === "true"
+    };
+    const form = document.querySelector("#chat-message-form");
+    const currentPreview = document.querySelector("#chat-reply-preview");
+    if (currentPreview) currentPreview.remove();
+    form?.insertAdjacentHTML("beforebegin", `<div class="chat-reply-preview" id="chat-reply-preview"><span>Replying to <strong>${escapeHTML(pendingChatReply.sender)}</strong><small>${escapeHTML(pendingChatReply.body || (pendingChatReply.hasImage ? "Image attachment" : ""))}</small></span><button type="button" data-action="cancel-chat-reply" aria-label="Cancel reply">×</button></div>`);
+    document.querySelector("#chat-message-input")?.focus();
+  } else if (action === "cancel-chat-reply") {
+    pendingChatReply = null;
+    document.querySelector("#chat-reply-preview")?.remove();
+  } else if (action === "open-property-chat") {
+    const property = getProperty(id);
+    if (property) void openPropertyChat(property);
+  } else if (action === "close-property-chat") {
+    closePropertyChat();
+  } else if (action === "logout") {
     apiRequest("/auth/logout", { method: "POST" })
       .then(() => {
         dashboardData = null;
@@ -2130,6 +2912,15 @@ document.addEventListener("click", (event) => {
         navigate("home");
         showToast(`Could not confirm sign out: ${error.message}`, "error");
       });
+  } else if (action === "activate-role") {
+    apiRequest("/users/me/active-role", {
+      method: "PATCH",
+      body: JSON.stringify({ active_role: actionButton.dataset.role })
+    }).then(({ user }) => {
+      if (!dashboardData) return;
+      dashboardData.user = user;
+      renderDashboardTab(defaultDashboardTab(user.active_role));
+    }).catch((error) => showToast(error.message, "error"));
   } else if (action === "wishlist") toggleWishlist(id);
   else if (action === "quick-view") renderQuickView(id);
   else if (action === "compare" || action === "add-compare") toggleCompare(id);
@@ -2239,6 +3030,48 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("change", (event) => {
   const input = event.target;
+  if (input.matches("#chat-image-input")) {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (!CHAT_IMAGE_TYPES.includes(file.type)) {
+      showToast("Choose a PNG, JPEG, WebP, or GIF image.", "error");
+      input.value = "";
+      return;
+    }
+    if (file.size > CHAT_IMAGE_MAX_BYTES) {
+      showToast("Choose an image smaller than 5 MB.", "error");
+      input.value = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      pendingChatImage = { name: file.name, dataUrl: String(reader.result) };
+      const preview = document.querySelector("#chat-image-preview");
+      if (preview) {
+        preview.innerHTML = `<img src="${escapeHTML(pendingChatImage.dataUrl)}" alt="Selected image preview"><span>${escapeHTML(pendingChatImage.name)}</span><button type="button" class="chat-remove-image" data-action="remove-chat-image" aria-label="Remove selected image">×</button>`;
+        preview.hidden = false;
+      }
+    });
+    reader.addEventListener("error", () => showToast("The image preview could not be read.", "error"));
+    reader.readAsDataURL(file);
+    return;
+  }
+  if (input.matches("[data-inquiry-status]")) {
+    apiRequest(`/users/me/listing-inquiries/${encodeURIComponent(input.dataset.inquiryStatus)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: input.value })
+    }).then((updated) => {
+      dashboardData.sellerInquiries = dashboardData.sellerInquiries.map((inquiry) =>
+        Number(inquiry.id) === Number(input.dataset.inquiryStatus) ? { ...inquiry, status: updated.status } : inquiry
+      );
+      showToast("Enquiry status updated.");
+      renderDashboardTab("seller-inquiries");
+    }).catch((error) => {
+      showToast(error.message, "error");
+      renderDashboardTab("seller-inquiries");
+    });
+    return;
+  }
   if (input.matches("[data-listing-status]")) {
     apiRequest(`/users/me/listings/${encodeURIComponent(input.dataset.listingStatus)}/status`, {
       method: "PATCH",
@@ -2293,6 +3126,11 @@ document.addEventListener("drop", (event) => {
 document.addEventListener("submit", (event) => {
   const form = event.target;
   const formId = form.getAttribute("id");
+  if (formId === "chat-message-form") {
+    event.preventDefault();
+    void submitChatMessage(form);
+    return;
+  }
   if (formId === "login-form") {
     event.preventDefault();
     const data = new FormData(form);
@@ -2310,7 +3148,8 @@ document.addEventListener("submit", (event) => {
         showToast(`Signed in, but saved properties could not be loaded: ${error.message}`, "error");
       }
       showToast("Signed in successfully.");
-      navigate(admin && user.role === "admin" ? "admin" : "dashboard");
+      if (admin && user.role === "admin") navigate("admin");
+      else resumeAfterAuthentication("dashboard");
     }).catch((error) => showFormError(form, error.message));
     return;
   }
@@ -2323,32 +3162,57 @@ document.addEventListener("submit", (event) => {
         name: data.get("name"),
         email: data.get("email"),
         password: data.get("password"),
-        account_type: data.get("accountType"),
         phone: data.get("phone") || null,
         whatsapp_number: data.get("whatsappNumber") || null
       })
     }).then(async ({ user }) => {
-      authenticatedSessionUser = user;
+      let activeUser = user;
+      try {
+        ({ user: activeUser } = await apiRequest("/users/me/active-role", {
+          method: "PATCH",
+          body: JSON.stringify({ active_role: data.get("activeRole") })
+        }));
+      } catch (error) {
+        authenticatedSessionUser = user;
+        resumeAfterAuthentication("dashboard");
+        showToast(`Account created, but your starting mode could not be saved: ${error.message}`, "error");
+        return;
+      }
+      authenticatedSessionUser = activeUser;
       try {
         await refreshApiWishlist();
       } catch (error) {
         console.error("Could not load saved properties after account creation.", error);
       }
       showToast("Account created.");
-      navigate("dashboard");
+      resumeAfterAuthentication("dashboard");
     }).catch((error) => showFormError(form, error.message));
     return;
   }
   if (formId === "profile-form") {
     event.preventDefault();
     const data = new FormData(form);
+    const rentalLocations = form.querySelector('[name="rentalLocations"]');
+    const rentalPreferences = rentalLocations ? {
+      locations: String(data.get("rentalLocations") || "").split(",").map((location) => location.trim()).filter(Boolean),
+      budget_min: data.get("rentalBudgetMin") ? Number(data.get("rentalBudgetMin")) : null,
+      budget_max: data.get("rentalBudgetMax") ? Number(data.get("rentalBudgetMax")) : null,
+      bedrooms: data.get("rentalBedrooms") ? Number(data.get("rentalBedrooms")) : null,
+      property_type: String(data.get("rentalPropertyType") || "").trim() || null
+    } : undefined;
+    if (rentalPreferences?.budget_min !== null && rentalPreferences?.budget_max !== null
+      && rentalPreferences.budget_max < rentalPreferences.budget_min) {
+      showFormError(form, "Maximum monthly budget must be at least the minimum budget.");
+      return;
+    }
     apiRequest("/users/me", {
       method: "PATCH",
       body: JSON.stringify({
         name: data.get("name"),
         email: data.get("email"),
         phone: data.get("phone") || null,
-        whatsapp_number: data.get("whatsappNumber") || null
+        whatsapp_number: data.get("whatsappNumber") || null,
+        ...(rentalPreferences ? { rental_preferences: rentalPreferences } : {})
       })
     }).then(({ user }) => {
       dashboardData.user = user;
@@ -2421,21 +3285,20 @@ document.addEventListener("submit", (event) => {
   if (formId === "enquiry-form") {
     event.preventDefault();
     const data = new FormData(form);
+    const enquiry = {
+      property_id: Number(form.dataset.propertyId),
+      message: String(data.get("message")).trim()
+    };
     apiRequest("/inquiries", {
       method: "POST",
-      body: JSON.stringify({
-        property_id: Number(form.dataset.propertyId),
-        message: String(data.get("message")).trim()
-      })
-    }).then(() => {
+      body: JSON.stringify(enquiry)
+    }).then(({ conversation_id: conversationId }) => {
       showToast("Your inquiry has been sent.");
-      navigate("dashboard");
-      window.setTimeout(() => {
-        if (dashboardData) renderDashboardTab("inquiries");
-      }, 250);
+      navigate(`chats/${encodeURIComponent(conversationId)}`);
     }).catch((error) => {
       if (error.status === 401) {
-        sessionStorage.setItem("homehub-return-after-login", "dashboard");
+        sessionStorage.setItem("homehub-return-after-login", "chats");
+        sessionStorage.setItem("homehub-pending-enquiry", JSON.stringify(enquiry));
         navigate("login");
       } else {
         showFormError(form, error.message);

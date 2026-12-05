@@ -1,0 +1,7 @@
+backend/chat_uploads/
+chat_uploads/
+**/__pycache__/
+**/.venv/
+**/venv/
+*.py[cod]
+backend/homehub.db
