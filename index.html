@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <base href="frontend/">
   <meta name="description" content="Find a place that feels like yours with HomeHub.">
   <meta name="homehub-api-base-url" content="http://127.0.0.1:8000">
   <title>HomeHub — Find your kind of home</title>
@@ -33,9 +34,6 @@
 
     <nav class="main-navigation" id="main-navigation" aria-label="Main navigation">
       <a href="#home" class="is-current" aria-current="page">Home</a>
-      <a href="#/buy">Buy</a>
-      <a href="#/rent">Rent</a>
-      <a href="#/sell">Sell</a>
       <a href="#about">About</a>
       <a href="#footer">Contact</a>
       <a href="#/map">Map</a>
@@ -102,10 +100,10 @@
           <svg class="quick-link-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="m3 14 13-10 13 10M7 12v16h18V12M12 28v-9h8v9"/></svg>
           <span class="quick-link-copy"><strong>Buy</strong><small>Find your perfect home</small></span>
         </a>
-        <span class="hero-quick-link hero-quick-label">
+        <a class="hero-quick-link" href="#/rent">
           <svg class="quick-link-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 14.5 16 7l9 7.5V27H7z"/><path d="M12 27v-8h8v8M11 11l5-4 5 4"/></svg>
           <span class="quick-link-copy"><strong>Rent</strong><small>Find a place to live</small></span>
-        </span>
+        </a>
         <a class="hero-quick-link" href="#/sell">
           <svg class="quick-link-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="m4 12 7-7 6 3 4-3 7 7-5 5-3-2-4 4-3-2-3 2-6-7Z"/><path d="m9 17 4 4m4-2 4 4m-11-2 3 3m14-10 3 4-8 8-3-3"/></svg>
           <span class="quick-link-copy"><strong>Sell</strong><small>Get the best value</small></span>
@@ -309,6 +307,11 @@
   <dialog class="property-dialog" id="property-dialog" aria-labelledby="dialog-title">
     <button class="dialog-close" id="dialog-close" type="button" aria-label="Close property details">×</button>
     <div id="dialog-content"></div>
+  </dialog>
+  <dialog class="property-chat-dialog" id="property-chat-dialog" aria-label="Property conversation">
+    <section class="chat-thread" id="property-chat-thread" aria-label="Property conversation">
+      <div class="chat-empty-state"><p>Choose a property enquiry to start chatting.</p></div>
+    </section>
   </dialog>
 </body>
 </html>

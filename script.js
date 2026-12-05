@@ -1684,7 +1684,7 @@ function ownerListingForm(property = {}) {
 function renderLoginPage(admin = false) {
   renderPageShell(admin ? "Administrator sign in" : "Welcome back", admin
     ? "Sign in with an administrator account configured by the server owner."
-    : "Sign in to manage your listings, saved properties, enquiries, and profile.", `
+    : "Sign in to your one HomeHub account to switch between Buyer, Seller, and Renter modes.", `
     <form id="login-form" class="form-card stacked-form auth-card" data-admin="${admin}">
       <label>Email<input name="email" type="email" autocomplete="username" required></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
@@ -1695,25 +1695,28 @@ function renderLoginPage(admin = false) {
 }
 
 function renderSignupPage() {
-  renderPageShell("Create your HomeHub account", "Sign up as a buyer, seller, or tenant. Public signup never grants administrator access.", `
+  renderPageShell("Create your HomeHub account", "One account for buying, selling, and renting. Switch modes any time from your dashboard.", `
     <form id="signup-form" class="form-card stacked-form auth-card">
-      <label>Full name<input name="name" minlength="2" maxlength="120" autocomplete="name" required></label>
+      <label>Name<input name="name" minlength="2" maxlength="120" autocomplete="name" required></label>
       <label>Email<input name="email" type="email" maxlength="254" autocomplete="email" required></label>
       <label>Password<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required><small>Use at least 12 characters.</small></label>
-      <label>Account type<select name="accountType"><option value="buyer">Buyer</option><option value="seller">Seller</option><option value="tenant">Tenant</option></select></label>
-      <label>Phone<input name="phone" type="tel" maxlength="20" autocomplete="tel"></label>
-      <label>WhatsApp number<input name="whatsappNumber" type="tel" maxlength="20"></label>
+      <label>Account type
+        <select name="activeRole" required>
+          <option value="buyer" selected>Buyer</option>
+          <option value="seller">Seller</option>
+          <option value="renter">Renter</option>
+        </select>
+        <small>This selects your starting mode. Your one account can switch to all three roles.</small>
+      </label>
       <button class="primary-button" type="submit">Create account</button><p class="form-message" aria-live="polite"></p>
       <p>Already registered? <a class="inline-link" href="#/login">Sign in</a>.</p>
     </form>`, { showPrototypeWarning: false });
 }
 
 function renderUserDashboard() {
-  renderPageShell("Your HomeHub dashboard", "Manage your listings, saved properties, enquiries, and account settings.", `
-    <div class="dashboard-tabs" role="tablist" aria-label="Dashboard sections">
-      ${["listings", "saved", "inquiries", "profile"].map((tab, index) => `<button type="button" role="tab" aria-selected="${index === 0}" data-action="dashboard-tab" data-dashboard-tab="${tab}">${["My listings", "Saved properties", "My inquiries", "Profile settings"][index]}</button>`).join("")}
-      <button class="secondary-button" type="button" data-action="logout">Sign out</button>
-    </div>
+  renderPageShell("Your HomeHub dashboard", "One profile for buying, selling, and renting. Switch modes without signing out.", `
+    <div class="dashboard-role-switch" id="dashboard-role-switch" aria-label="Your HomeHub roles"></div>
+    <div class="dashboard-tabs" id="dashboard-tabs" role="tablist" aria-label="Dashboard sections"></div>
     <div id="user-dashboard-content"><p class="helper-note">Loading your account…</p></div>`, { showPrototypeWarning: false, eyebrow: "HomeHub · Your account" });
   apiRequest("/auth/me").then(async ({ user }) => {
     if (window.location.hash !== "#/dashboard") return;
@@ -1722,16 +1725,20 @@ function renderUserDashboard() {
       navigate("admin");
       return;
     }
+    user.roles = user.roles || [user.account_type === "tenant" ? "renter" : user.account_type || "buyer"];
+    user.active_role = user.roles.includes(user.active_role) ? user.active_role : user.roles[0];
     try {
-      const [listings, inquiries, savedProperties] = await Promise.all([
-        apiRequest("/users/me/listings"),
+      const [listings, inquiries, savedProperties, sellerInquiries] = await Promise.all([
+        user.roles.includes("seller") ? apiRequest("/users/me/listings") : Promise.resolve([]),
         apiRequest("/users/me/inquiries"),
-        apiRequest("/users/me/wishlist")
+        apiRequest("/users/me/wishlist"),
+        user.roles.includes("seller") ? apiRequest("/users/me/listing-inquiries") : Promise.resolve([])
       ]);
       if (window.location.hash !== "#/dashboard") return;
       updateBackendWishlist(savedProperties);
-      dashboardData = { user, listings, inquiries };
-      renderDashboardTab("listings");
+      dashboardData = { user, listings, inquiries, sellerInquiries };
+      renderDashboardNavigation(user.active_role);
+      renderDashboardTab(defaultDashboardTab(user.active_role));
     } catch (error) {
       if (window.location.hash === "#/dashboard") {
         document.querySelector("#user-dashboard-content").innerHTML = `<p class="security-notice">${escapeHTML(error.message)}</p>`;
@@ -1742,12 +1749,32 @@ function renderUserDashboard() {
   });
 }
 
+function defaultDashboardTab(role) {
+  return role === "seller" ? "listings" : "saved";
+}
+
+function dashboardTabsForRole(role) {
+  if (role === "seller") return [["listings", "My listings"], ["seller-inquiries", "Property enquiries"], ["profile", "Profile settings"]];
+  if (role === "renter") return [["saved", "Saved rentals"], ["inquiries", "Rental enquiries"], ["profile", "Rental preferences"]];
+  return [["saved", "Saved properties"], ["inquiries", "My enquiries"], ["profile", "Profile settings"]];
+}
+
+function renderDashboardNavigation(selectedTab) {
+  if (!dashboardData) return;
+  const { user } = dashboardData;
+  const roleLabels = { buyer: "Buyer", seller: "Seller", renter: "Renter" };
+  const roleSwitch = document.querySelector("#dashboard-role-switch");
+  roleSwitch.innerHTML = `<span>Switch mode</span>${user.roles.map((role) => `<button type="button" data-action="activate-role" data-role="${escapeHTML(role)}" aria-pressed="${role === user.active_role}">${roleLabels[role]}</button>`).join("")}`;
+  const tabs = dashboardTabsForRole(user.active_role);
+  const tabList = document.querySelector("#dashboard-tabs");
+  tabList.innerHTML = `${tabs.map(([tab, label]) => `<button type="button" role="tab" aria-selected="${tab === selectedTab}" data-action="dashboard-tab" data-dashboard-tab="${tab}">${label}</button>`).join("")}<button class="secondary-button" type="button" data-action="logout">Sign out</button>`;
+}
+
 function renderDashboardTab(tab) {
   const content = document.querySelector("#user-dashboard-content");
   if (!content || !dashboardData) return;
-  document.querySelectorAll("[data-dashboard-tab]").forEach((button) => {
-    button.setAttribute("aria-selected", String(button.dataset.dashboardTab === tab));
-  });
+  if (!dashboardTabsForRole(dashboardData.user.active_role).some(([key]) => key === tab)) tab = defaultDashboardTab(dashboardData.user.active_role);
+  renderDashboardNavigation(tab);
   if (tab === "listings") {
     const listings = dashboardData.listings;
     content.innerHTML = `<section role="tabpanel"><div class="dashboard-topline"><h2>My listings</h2><a class="primary-button" href="#/sell">+ List a property</a></div>
@@ -1765,11 +1792,18 @@ function renderDashboardTab(tab) {
       </article>`).join("")}</div>` : '<p class="empty-state">You have no listings yet. Use “List a property” to submit one for review.</p>'}
     </section>`;
   } else if (tab === "saved") {
-    const saved = getProperties().filter((property) => wishlistedPropertyIds.has(String(property.id)));
-    content.innerHTML = `<section role="tabpanel"><h2>Saved properties</h2><p class="helper-note">Backend listings are saved to your account. Sample listings stay in this browser.</p>
+    const activeRole = dashboardData.user.active_role;
+    const purpose = activeRole === "renter" ? "Rent" : "Buy";
+    const saved = getProperties().filter((property) => wishlistedPropertyIds.has(String(property.id)) && property.purpose === purpose);
+    content.innerHTML = `<section role="tabpanel"><div class="dashboard-topline"><div><h2>${activeRole === "renter" ? "Saved rentals" : "Saved properties"}</h2><p class="helper-note">Saved to your account across your devices.</p></div><a class="primary-button" href="${activeRole === "renter" ? "#/rent" : "#/buy"}">Browse ${activeRole === "renter" ? "rentals" : "homes for sale"}</a></div>
       <div class="property-grid app-property-grid" id="dashboard-saved-grid"></div>
-      <p class="empty-state"${saved.length ? " hidden" : ""}>You have no saved properties in this browser.</p></section>`;
+      <p class="empty-state"${saved.length ? " hidden" : ""}>You have no saved ${activeRole === "renter" ? "rentals" : "properties"} yet.</p></section>`;
     renderCards(document.querySelector("#dashboard-saved-grid"), saved);
+  } else if (tab === "seller-inquiries") {
+    const inquiries = dashboardData.sellerInquiries;
+    content.innerHTML = `<section role="tabpanel"><h2>Property enquiries</h2>${inquiries.length
+      ? `<div class="activity-list">${inquiries.map((inquiry) => `<article class="activity-card"><div><h3>${escapeHTML(inquiry.property_title)}</h3><p>${escapeHTML(inquiry.location)}</p><p>${escapeHTML(inquiry.buyer_name)} · <a class="inline-link" href="mailto:${escapeHTML(inquiry.buyer_email)}">${escapeHTML(inquiry.buyer_email)}</a></p><p>${escapeHTML(inquiry.message)}</p><small>${escapeHTML(inquiry.created_at)}</small></div><label class="dashboard-status-field">Status<select data-inquiry-status="${inquiry.id}">${["New", "Reviewed", "Resolved"].map((status) => `<option value="${status}"${inquiry.status === status ? " selected" : ""}>${status}</option>`).join("")}</select></label></article>`).join("")}</div>`
+      : '<p class="empty-state">No enquiries have arrived for your listings yet.</p>'}</section>`;
   } else if (tab === "inquiries") {
     const inquiries = dashboardData.inquiries;
     content.innerHTML = `<section role="tabpanel"><h2>My inquiries</h2>${inquiries.length
@@ -1777,12 +1811,23 @@ function renderDashboardTab(tab) {
       : '<p class="empty-state">No inquiries have been submitted from this account yet.</p>'}</section>`;
   } else {
     const user = dashboardData.user;
+    const preferences = user.rental_preferences || {};
     content.innerHTML = `<section role="tabpanel" class="profile-settings"><h2>Profile settings</h2>
       <form id="profile-form" class="form-card stacked-form">
         <label>Name<input name="name" value="${escapeHTML(user.name)}" minlength="2" required></label>
         <label>Phone<input name="phone" type="tel" value="${escapeHTML(user.phone || "")}"></label>
         <label>WhatsApp<input name="whatsappNumber" type="tel" value="${escapeHTML(user.whatsapp_number || "")}"></label>
         <label>Email<input name="email" type="email" value="${escapeHTML(user.email)}" required></label>
+        ${user.roles.includes("renter") ? `<fieldset class="rental-preferences">
+          <legend>Rental preferences</legend>
+          <label>Preferred areas<input name="rentalLocations" value="${escapeHTML((preferences.locations || []).join(", "))}" placeholder="e.g. Kakkanad, Ernakulam"></label>
+          <div class="form-grid">
+            <label>Minimum monthly budget (₹)<input name="rentalBudgetMin" type="number" min="0" value="${escapeHTML(preferences.budget_min ?? "")}"></label>
+            <label>Maximum monthly budget (₹)<input name="rentalBudgetMax" type="number" min="0" value="${escapeHTML(preferences.budget_max ?? "")}"></label>
+            <label>Bedrooms<input name="rentalBedrooms" type="number" min="0" max="30" value="${escapeHTML(preferences.bedrooms ?? "")}"></label>
+            <label>Property type<input name="rentalPropertyType" maxlength="80" value="${escapeHTML(preferences.property_type || "")}" placeholder="Any type"></label>
+          </div>
+        </fieldset>` : ""}
         <button class="primary-button" type="submit">Save profile</button><p class="form-message" aria-live="polite"></p>
       </form>
       <form id="password-form" class="form-card stacked-form">
@@ -2130,6 +2175,15 @@ document.addEventListener("click", (event) => {
         navigate("home");
         showToast(`Could not confirm sign out: ${error.message}`, "error");
       });
+  } else if (action === "activate-role") {
+    apiRequest("/users/me/active-role", {
+      method: "PATCH",
+      body: JSON.stringify({ active_role: actionButton.dataset.role })
+    }).then(({ user }) => {
+      if (!dashboardData) return;
+      dashboardData.user = user;
+      renderDashboardTab(defaultDashboardTab(user.active_role));
+    }).catch((error) => showToast(error.message, "error"));
   } else if (action === "wishlist") toggleWishlist(id);
   else if (action === "quick-view") renderQuickView(id);
   else if (action === "compare" || action === "add-compare") toggleCompare(id);
@@ -2239,6 +2293,22 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("change", (event) => {
   const input = event.target;
+  if (input.matches("[data-inquiry-status]")) {
+    apiRequest(`/users/me/listing-inquiries/${encodeURIComponent(input.dataset.inquiryStatus)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: input.value })
+    }).then((updated) => {
+      dashboardData.sellerInquiries = dashboardData.sellerInquiries.map((inquiry) =>
+        Number(inquiry.id) === Number(input.dataset.inquiryStatus) ? { ...inquiry, status: updated.status } : inquiry
+      );
+      showToast("Enquiry status updated.");
+      renderDashboardTab("seller-inquiries");
+    }).catch((error) => {
+      showToast(error.message, "error");
+      renderDashboardTab("seller-inquiries");
+    });
+    return;
+  }
   if (input.matches("[data-listing-status]")) {
     apiRequest(`/users/me/listings/${encodeURIComponent(input.dataset.listingStatus)}/status`, {
       method: "PATCH",
@@ -2323,12 +2393,23 @@ document.addEventListener("submit", (event) => {
         name: data.get("name"),
         email: data.get("email"),
         password: data.get("password"),
-        account_type: data.get("accountType"),
         phone: data.get("phone") || null,
         whatsapp_number: data.get("whatsappNumber") || null
       })
     }).then(async ({ user }) => {
-      authenticatedSessionUser = user;
+      let activeUser = user;
+      try {
+        ({ user: activeUser } = await apiRequest("/users/me/active-role", {
+          method: "PATCH",
+          body: JSON.stringify({ active_role: data.get("activeRole") })
+        }));
+      } catch (error) {
+        authenticatedSessionUser = user;
+        navigate("dashboard");
+        showToast(`Account created, but your starting mode could not be saved: ${error.message}`, "error");
+        return;
+      }
+      authenticatedSessionUser = activeUser;
       try {
         await refreshApiWishlist();
       } catch (error) {
@@ -2342,13 +2423,27 @@ document.addEventListener("submit", (event) => {
   if (formId === "profile-form") {
     event.preventDefault();
     const data = new FormData(form);
+    const rentalLocations = form.querySelector('[name="rentalLocations"]');
+    const rentalPreferences = rentalLocations ? {
+      locations: String(data.get("rentalLocations") || "").split(",").map((location) => location.trim()).filter(Boolean),
+      budget_min: data.get("rentalBudgetMin") ? Number(data.get("rentalBudgetMin")) : null,
+      budget_max: data.get("rentalBudgetMax") ? Number(data.get("rentalBudgetMax")) : null,
+      bedrooms: data.get("rentalBedrooms") ? Number(data.get("rentalBedrooms")) : null,
+      property_type: String(data.get("rentalPropertyType") || "").trim() || null
+    } : undefined;
+    if (rentalPreferences?.budget_min !== null && rentalPreferences?.budget_max !== null
+      && rentalPreferences.budget_max < rentalPreferences.budget_min) {
+      showFormError(form, "Maximum monthly budget must be at least the minimum budget.");
+      return;
+    }
     apiRequest("/users/me", {
       method: "PATCH",
       body: JSON.stringify({
         name: data.get("name"),
         email: data.get("email"),
         phone: data.get("phone") || null,
-        whatsapp_number: data.get("whatsappNumber") || null
+        whatsapp_number: data.get("whatsappNumber") || null,
+        ...(rentalPreferences ? { rental_preferences: rentalPreferences } : {})
       })
     }).then(({ user }) => {
       dashboardData.user = user;
